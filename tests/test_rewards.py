@@ -1,0 +1,149 @@
+"""CPU tests for the Python reward stack (synthetic state tensors, no simulator)."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from python.rewards import REWARDS, RewardContext, RewardStack  # noqa: E402
+from python.rewards.state import (  # noqa: E402
+    EVENT_OFFSET, OPP_OFFSET, SELF_OFFSET, STATE_DIM, with_state_output,
+)
+
+
+def blank(n: int = 1) -> torch.Tensor:
+    s = torch.zeros(n, 2, STATE_DIM)
+    s[..., SELF_OFFSET + 11] = 1.0  # up = +z
+    s[..., OPP_OFFSET + 11] = 1.0
+    s[..., EVENT_OFFSET + 1] = 5.0  # no touch this step
+    return s
+
+
+def ctx(prev: torch.Tensor, cur: torch.Tensor, term: bool = False) -> RewardContext:
+    n = cur.shape[0]
+    return RewardContext(prev, cur, torch.full((n,), term), torch.zeros(n, dtype=torch.bool))
+
+
+class LibraryTest(unittest.TestCase):
+    def test_every_reward_runs_and_is_finite(self):
+        c = ctx(blank(4), blank(4) + torch.randn(4, 2, STATE_DIM) * 0.1)
+        for name, fn in REWARDS.items():
+            out = fn(c).float()
+            self.assertEqual(tuple(out.shape), (4, 2), name)
+            self.assertTrue(bool(torch.isfinite(out).all()), name)
+        self.assertGreaterEqual(len(REWARDS), 50)
+
+    def test_velocity_player_to_ball(self):
+        cur = blank()
+        cur[0, 0, 1] = 1000.0                   # ball y (seat 0 view)
+        cur[0, 0, SELF_OFFSET + 4] = 2300.0     # car vel y toward ball
+        cur[0, 1, 1] = -1000.0                  # seat 1: ball behind
+        cur[0, 1, SELF_OFFSET + 4] = 1150.0
+        r = REWARDS["velocity_player_to_ball"](ctx(blank(), cur))
+        torch.testing.assert_close(r, torch.tensor([[1.0, -0.5]]))
+
+    def test_goal_sign_follows_mirrored_ball(self):
+        cur = blank()
+        cur[0, 0, 1] = 5200.0    # blue view: ball in opponent net
+        cur[0, 1, 1] = -5200.0   # orange view (mirrored): in own net
+        r = REWARDS["goal"](ctx(blank(), cur, term=True))
+        torch.testing.assert_close(r, torch.tensor([[1.0, -1.0]]))
+        r0 = REWARDS["goal"](ctx(blank(), cur, term=False))
+        torch.testing.assert_close(r0, torch.zeros(1, 2))
+
+    def test_touch_goes_to_nearest_car(self):
+        cur = blank()
+        cur[..., EVENT_OFFSET + 1] = 0.0           # someone touched
+        cur[0, :, 1] = 200.0                       # ball 200 uu ahead of self (both seats)
+        cur[0, 0, OPP_OFFSET + 1] = 2000.0         # seat 0's opponent far away
+        cur[0, 1, OPP_OFFSET + 1] = 0.0
+        cur[0, 1, SELF_OFFSET + 1] = -2000.0       # seat 1 is the far car
+        r = REWARDS["touch"](ctx(blank(), cur))
+        torch.testing.assert_close(r, torch.tensor([[1.0, 0.0]]))
+
+    def test_save_needs_on_target_ball_and_redirect(self):
+        prev, cur = blank(), blank()
+        prev[0, 0, 1], prev[0, 0, 4] = -4000.0, -3000.0   # heading into own net
+        cur[0, 0, 1], cur[0, 0, 4] = -4100.0, 2000.0      # cleared
+        cur[0, 0, SELF_OFFSET + 1] = -4250.0
+        cur[..., EVENT_OFFSET + 1] = 0.0
+        cur[0, 0, OPP_OFFSET + 1] = 3000.0
+        r = REWARDS["save"](ctx(prev, cur))
+        self.assertEqual(float(r[0, 0]), 1.0)
+
+
+class StackTest(unittest.TestCase):
+    def _stack(self, terms, **extra):
+        return RewardStack({"term": terms, **extra})
+
+    def test_weighted_sum_and_breakdown(self):
+        s = self._stack([{"reward": "constant", "weight": 2.0},
+                         {"reward": "constant", "label": "c2", "weight": -0.5}])
+        r = s(ctx(blank(3), blank(3)))
+        torch.testing.assert_close(r, torch.full((3, 2), 1.5))
+        self.assertEqual(s.pop_breakdown(), {"constant": 2.0, "c2": -0.5})
+        self.assertEqual(s.pop_breakdown(), {})
+
+    def test_wraps(self):
+        cur = blank()
+        cur[0, 0, SELF_OFFSET + 16] = 1.0   # seat 0 on ground, seat 1 airborne
+        s = self._stack([
+            {"reward": "constant", "label": "air", "wrap": [{"op": "when", "cond": "airborne"}]},
+            {"reward": "constant", "label": "gnd", "wrap": [{"op": "unless", "cond": "airborne"},
+                                                            {"op": "scale", "k": 3.0}]},
+        ])
+        raw = s.raw_values(ctx(blank(), cur))
+        torch.testing.assert_close(raw[0], torch.tensor([[0.0, 1.0]]))
+        torch.testing.assert_close(raw[1], torch.tensor([[3.0, 0.0]]))
+
+    def test_zero_sum_and_potential(self):
+        prev, cur = blank(), blank()
+        cur[0, 0, 1], cur[0, 1, 1] = 2560.0, -2560.0      # ball_y: +0.5 / -0.5
+        s = self._stack([
+            {"reward": "ball_y", "label": "zs", "wrap": [{"op": "zero_sum"}]},
+            {"reward": "ball_y", "label": "pot", "potential": 1.0},
+        ])
+        raw = s.raw_values(ctx(prev, cur))
+        torch.testing.assert_close(raw[0], torch.tensor([[1.0, -1.0]]))
+        torch.testing.assert_close(raw[1], torch.tensor([[0.5, -0.5]]))  # phi(prev)=0
+
+    def test_stage_overrides_and_validation(self):
+        s = self._stack([{"reward": "constant", "weight": 1.0}],
+                        stage={"late": {"constant": 4.0}})
+        self.assertTrue(s.set_stage("late"))
+        self.assertFalse(s.set_stage("nope"))
+        torch.testing.assert_close(s(ctx(blank(), blank())), torch.full((1, 2), 4.0))
+        with self.assertRaises(ValueError):
+            self._stack([{"reward": "constant"}], stage={"x": {"missing": 1.0}})
+        with self.assertRaises(KeyError):
+            self._stack([{"reward": "no_such_reward"}])
+        with self.assertRaises(ValueError):
+            self._stack([{"reward": "constant"}, {"reward": "constant"}])
+
+    def test_shipped_config_loads(self):
+        s = RewardStack.from_toml(ROOT / "configs" / "rewards_d3.toml")
+        self.assertFalse(s.device_rewards)
+        self.assertTrue(s.set_stage("stage2_diamond3_1v1_match"))
+        r = s(ctx(blank(8), blank(8) + torch.randn(8, 2, STATE_DIM)))
+        self.assertTrue(bool(torch.isfinite(r).all()))
+
+
+class StateSpecTest(unittest.TestCase):
+    def test_state_output_validates_and_keeps_policy_outputs(self):
+        from python.rl_schema import ObsSpec, make_obs_profile
+        base = make_obs_profile("nexto")
+        spec = with_state_output(base)
+        ObsSpec.from_dict(spec)
+        self.assertEqual([o["name"] for o in spec["outputs"]], ["q", "kv", "state"])
+        self.assertEqual(spec["outputs"][2]["shape"]["sizes"], [2, STATE_DIM])
+        self.assertEqual(len(base["outputs"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

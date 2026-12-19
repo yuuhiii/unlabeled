@@ -1,0 +1,378 @@
+"""Built-in rewards and conditions (all batched ``[N, 2]`` torch, GPU-friendly).
+
+Scales are chosen so a "good" value is about 1. Event rewards fire on the
+decision step they happen; continuous ones fire every step, so give those small
+weights~
+"""
+
+from __future__ import annotations
+
+import torch
+
+from python.rewards.context import (
+    BALL_MAX_SPEED, BALL_RADIUS, CAR_MAX_SPEED, FIELD_HALF_Y, GOAL_HEIGHT,
+    SUPERSONIC_SPEED, RewardContext, _dot, _norm, _on_target, _unit,
+)
+from python.rewards.registry import condition, reward
+
+
+def _f(mask: torch.Tensor) -> torch.Tensor:
+    return mask.float()
+
+
+# ---------------------------------------------------------------- events
+@reward("goal")
+def goal(ctx: RewardContext) -> torch.Tensor:
+    return _f(ctx.scored) - _f(ctx.conceded)
+
+
+@reward("goal_scored")
+def goal_scored(ctx: RewardContext) -> torch.Tensor:
+    return _f(ctx.scored)
+
+
+@reward("goal_conceded")
+def goal_conceded(ctx: RewardContext) -> torch.Tensor:
+    return _f(ctx.conceded)
+
+
+@reward("goal_speed")
+def goal_speed(ctx: RewardContext) -> torch.Tensor:
+    """Scoring bonus scaled by how hard the ball went in."""
+    return _f(ctx.scored) * (ctx.ball_speed / BALL_MAX_SPEED)
+
+
+@reward("touch")
+def touch(ctx: RewardContext) -> torch.Tensor:
+    return _f(ctx.touched)
+
+
+@reward("touch_strength")
+def touch_strength(ctx: RewardContext) -> torch.Tensor:
+    return _f(ctx.touched) * (_norm(ctx.ball_vel_change) / BALL_MAX_SPEED)
+
+
+@reward("touch_height")
+def touch_height(ctx: RewardContext, power: float = 1.0, cap: float = 2044.0) -> torch.Tensor:
+    """Aerial touch: grows with ball height (0 at rest on the floor)."""
+    h = ((ctx.cur.ball_pos[..., 2] - BALL_RADIUS) / (cap - BALL_RADIUS)).clamp(0, 1)
+    return _f(ctx.touched) * h.pow(power)
+
+
+@reward("touch_toward_goal")
+def touch_toward_goal(ctx: RewardContext) -> torch.Tensor:
+    """Touch that sends the ball toward the opponent net."""
+    v = _dot(ctx.cur.ball_vel, _unit(ctx.ball_to_opp_goal)) / BALL_MAX_SPEED
+    return _f(ctx.touched) * v.clamp_min(0)
+
+
+@reward("shot")
+def shot(ctx: RewardContext) -> torch.Tensor:
+    return _f(ctx.touched & ctx.ball_heading_opp_goal)
+
+
+@reward("save")
+def save(ctx: RewardContext) -> torch.Tensor:
+    """Touch a ball that was on target for our net, and it no longer is."""
+    still = _on_target(ctx.cur.ball_pos, ctx.cur.ball_vel, -FIELD_HALF_Y)
+    return _f(ctx.touched & ctx.ball_heading_own_goal & ~still)
+
+
+@reward("clear")
+def clear(ctx: RewardContext) -> torch.Tensor:
+    """Touch in our defensive third that moves the ball up-field."""
+    deep = ctx.cur.ball_pos[..., 1] < -FIELD_HALF_Y / 3
+    return _f(ctx.touched & deep) * (ctx.cur.ball_vel[..., 1] / BALL_MAX_SPEED).clamp_min(0)
+
+
+@reward("flip_reset")
+def flip_reset(ctx: RewardContext) -> torch.Tensor:
+    """Regained the flip mid-air next to the ball."""
+    regained = (ctx.cur.car.has_flip > 0.5) & (ctx.prev.car.has_flip < 0.5)
+    airborne = ctx.cur.car.on_ground < 0.5
+    return _f(regained & airborne & (ctx.dist_to_ball < 250))
+
+
+@reward("demo")
+def demo(ctx: RewardContext) -> torch.Tensor:
+    return _f(ctx.demoed_opp & (_norm(ctx.cur.car.pos - ctx.cur.opp.pos) < 400))
+
+
+@reward("demoed")
+def demoed(ctx: RewardContext) -> torch.Tensor:
+    return _f(ctx.got_demoed)
+
+
+@reward("boost_pickup")
+def boost_pickup(ctx: RewardContext) -> torch.Tensor:
+    return ctx.boost_delta.clamp_min(0) / 100.0
+
+
+@reward("boost_pickup_weighted")
+def boost_pickup_weighted(ctx: RewardContext) -> torch.Tensor:
+    """Pickups worth more when low on boost (sqrt curve)."""
+    b0 = (ctx.prev.car.boost / 100.0).clamp(0, 1)
+    b1 = (ctx.cur.car.boost / 100.0).clamp(0, 1)
+    return (b1.sqrt() - b0.sqrt()).clamp_min(0)
+
+
+@reward("boost_spent")
+def boost_spent(ctx: RewardContext) -> torch.Tensor:
+    return (-ctx.boost_delta).clamp_min(0) / 100.0
+
+
+@reward("kickoff_first_touch")
+def kickoff_first_touch(ctx: RewardContext) -> torch.Tensor:
+    was_kickoff = (ctx.prev.ball_pos[..., :2].abs().amax(-1) < 1.0) & (_norm(ctx.prev.ball_vel) < 1.0)
+    return _f(was_kickoff & ctx.touched)
+
+
+# ---------------------------------------------------------------- movement
+@reward("velocity_player_to_ball")
+def velocity_player_to_ball(ctx: RewardContext) -> torch.Tensor:
+    return _dot(ctx.cur.car.vel, ctx.dir_to_ball) / CAR_MAX_SPEED
+
+
+@reward("speed_toward_ball")
+def speed_toward_ball(ctx: RewardContext) -> torch.Tensor:
+    return velocity_player_to_ball(ctx).clamp_min(0)
+
+
+@reward("speed")
+def speed(ctx: RewardContext) -> torch.Tensor:
+    return ctx.car_speed / CAR_MAX_SPEED
+
+
+@reward("supersonic")
+def supersonic(ctx: RewardContext) -> torch.Tensor:
+    return _f(ctx.car_speed >= SUPERSONIC_SPEED)
+
+
+@reward("face_ball")
+def face_ball(ctx: RewardContext) -> torch.Tensor:
+    return _dot(ctx.cur.car.forward, ctx.dir_to_ball)
+
+
+@reward("in_air")
+def in_air(ctx: RewardContext) -> torch.Tensor:
+    return _f(ctx.cur.car.on_ground < 0.5)
+
+
+@reward("on_ground")
+def on_ground(ctx: RewardContext) -> torch.Tensor:
+    return _f(ctx.cur.car.on_ground > 0.5)
+
+
+@reward("upright")
+def upright(ctx: RewardContext) -> torch.Tensor:
+    return ctx.cur.car.up[..., 2]
+
+
+@reward("height")
+def height(ctx: RewardContext) -> torch.Tensor:
+    return (ctx.cur.car.pos[..., 2] / GOAL_HEIGHT).clamp(0, 3)
+
+
+@reward("save_boost")
+def save_boost(ctx: RewardContext) -> torch.Tensor:
+    return (ctx.cur.car.boost / 100.0).clamp(0, 1).sqrt()
+
+
+@reward("boost_amount")
+def boost_amount(ctx: RewardContext) -> torch.Tensor:
+    return (ctx.cur.car.boost / 100.0).clamp(0, 1)
+
+
+@reward("flipping")
+def flipping(ctx: RewardContext) -> torch.Tensor:
+    return ctx.cur.car.is_flipping
+
+
+@reward("wavedash_land")
+def wavedash_land(ctx: RewardContext) -> torch.Tensor:
+    """Landed while flipping: the speed-conserving recovery."""
+    landed = (ctx.cur.car.on_ground > 0.5) & (ctx.prev.car.on_ground < 0.5)
+    return _f(landed & (ctx.prev.car.is_flipping > 0.5))
+
+
+# ---------------------------------------------------------------- ball
+@reward("ball_velocity_to_goal")
+def ball_velocity_to_goal(ctx: RewardContext) -> torch.Tensor:
+    return _dot(ctx.cur.ball_vel, _unit(ctx.ball_to_opp_goal)) / BALL_MAX_SPEED
+
+
+@reward("ball_velocity_from_own_goal")
+def ball_velocity_from_own_goal(ctx: RewardContext) -> torch.Tensor:
+    return -_dot(ctx.cur.ball_vel, _unit(ctx.ball_to_own_goal)) / BALL_MAX_SPEED
+
+
+@reward("ball_y")
+def ball_y(ctx: RewardContext) -> torch.Tensor:
+    """Ball field position: +1 at their goal line, -1 at ours."""
+    return ctx.cur.ball_pos[..., 1] / FIELD_HALF_Y
+
+
+@reward("liu_distance_ball_to_goal")
+def liu_distance_ball_to_goal(ctx: RewardContext, dispersion: float = 1.0) -> torch.Tensor:
+    d = _norm(ctx.ball_to_opp_goal) - (GOAL_HEIGHT / 2 + BALL_RADIUS)
+    return torch.exp(-0.5 * d / (CAR_MAX_SPEED * dispersion))
+
+
+@reward("liu_distance_player_to_ball")
+def liu_distance_player_to_ball(ctx: RewardContext) -> torch.Tensor:
+    d = (ctx.dist_to_ball - BALL_RADIUS).clamp_min(0)
+    return torch.exp(-0.5 * d / CAR_MAX_SPEED)
+
+
+@reward("ball_height")
+def ball_height(ctx: RewardContext) -> torch.Tensor:
+    return ((ctx.cur.ball_pos[..., 2] - BALL_RADIUS) / GOAL_HEIGHT).clamp(0, 3)
+
+
+# ---------------------------------------------------------------- positioning
+@reward("goal_side")
+def goal_side(ctx: RewardContext) -> torch.Tensor:
+    """Car between the ball and our own net."""
+    return _f(ctx.cur.car.pos[..., 1] < ctx.cur.ball_pos[..., 1])
+
+
+@reward("align_ball_goal")
+def align_ball_goal(ctx: RewardContext, offense: float = 0.5, defense: float = 0.5) -> torch.Tensor:
+    """Car-ball-goal alignment: line up shots and shadow the ball toward our net."""
+    car_ball = ctx.dir_to_ball
+    off = _dot(car_ball, _unit(ctx.ball_to_opp_goal))
+    car_own = _unit(ctx.goal((0.0, -FIELD_HALF_Y, 0.0)) - ctx.cur.car.pos)
+    deff = _dot(-car_ball, car_own)
+    return offense * off + defense * deff
+
+
+@reward("shadow")
+def shadow(ctx: RewardContext) -> torch.Tensor:
+    """Opponent has the ball: stay goal-side and facing it."""
+    defending = ~ctx.has_possession
+    return _f(defending & (ctx.cur.car.pos[..., 1] < ctx.cur.ball_pos[..., 1])) * face_ball(ctx).clamp_min(0)
+
+
+@reward("possession")
+def possession(ctx: RewardContext) -> torch.Tensor:
+    return _f(ctx.has_possession)
+
+
+@reward("closer_than_opponent")
+def closer_than_opponent(ctx: RewardContext) -> torch.Tensor:
+    return ((ctx.opp_dist_to_ball - ctx.dist_to_ball) / CAR_MAX_SPEED).clamp(-1, 1)
+
+
+@reward("kickoff_proximity")
+def kickoff_proximity(ctx: RewardContext) -> torch.Tensor:
+    return _f(ctx.is_kickoff) * torch.sign(ctx.opp_dist_to_ball - ctx.dist_to_ball)
+
+
+@reward("near_ball")
+def near_ball(ctx: RewardContext, radius: float = 240.0) -> torch.Tensor:
+    return _f(ctx.dist_to_ball < radius)
+
+
+@reward("defensive_third")
+def defensive_third(ctx: RewardContext) -> torch.Tensor:
+    return _f(ctx.cur.car.pos[..., 1] < -FIELD_HALF_Y / 3)
+
+
+# ---------------------------------------------------------------- control
+@reward("dribble")
+def dribble(ctx: RewardContext) -> torch.Tensor:
+    """Ball balanced on the roof while driving."""
+    rel = ctx.car_to_ball
+    up = _dot(rel, ctx.cur.car.up)
+    flat = _norm(rel - up.unsqueeze(-1) * ctx.cur.car.up)
+    on_roof = (up > 100) & (up < 260) & (flat < 110)
+    return _f(on_roof & (ctx.cur.car.on_ground > 0.5))
+
+
+@reward("dribble_under_pressure")
+def dribble_under_pressure(ctx: RewardContext, radius: float = 1200.0) -> torch.Tensor:
+    """Keep the dribble alive while the opponent is challenging."""
+    return dribble(ctx) * _f(ctx.opp_dist_to_ball < radius)
+
+
+@reward("air_dribble")
+def air_dribble(ctx: RewardContext) -> torch.Tensor:
+    both_air = (ctx.cur.car.on_ground < 0.5) & (ctx.cur.ball_pos[..., 2] > 300)
+    return _f(both_air & (ctx.dist_to_ball < 260)) * ball_velocity_to_goal(ctx).clamp_min(0).add(0.25)
+
+
+@reward("touch_under_pressure")
+def touch_under_pressure(ctx: RewardContext, radius: float = 800.0) -> torch.Tensor:
+    """Win the ball while the opponent is close (50/50s, keeping control)."""
+    return _f(ctx.touched & (ctx.opp_dist_to_ball < radius))
+
+
+@reward("constant")
+def constant(ctx: RewardContext) -> torch.Tensor:
+    return torch.ones_like(ctx.cur.episode_step)
+
+
+# ---------------------------------------------------------------- conditions
+@condition("airborne")
+def c_airborne(ctx: RewardContext) -> torch.Tensor:
+    return ctx.cur.car.on_ground < 0.5
+
+
+@condition("grounded")
+def c_grounded(ctx: RewardContext) -> torch.Tensor:
+    return ctx.cur.car.on_ground > 0.5
+
+
+@condition("ball_airborne")
+def c_ball_airborne(ctx: RewardContext, height: float = 300.0) -> torch.Tensor:
+    return ctx.cur.ball_pos[..., 2] > height
+
+
+@condition("ball_own_half")
+def c_ball_own_half(ctx: RewardContext) -> torch.Tensor:
+    return ctx.cur.ball_pos[..., 1] < 0
+
+
+@condition("ball_opp_half")
+def c_ball_opp_half(ctx: RewardContext) -> torch.Tensor:
+    return ctx.cur.ball_pos[..., 1] > 0
+
+
+@condition("kickoff")
+def c_kickoff(ctx: RewardContext) -> torch.Tensor:
+    return ctx.is_kickoff
+
+
+@condition("possession")
+def c_possession(ctx: RewardContext) -> torch.Tensor:
+    return ctx.has_possession
+
+
+@condition("near_ball")
+def c_near_ball(ctx: RewardContext, radius: float = 500.0) -> torch.Tensor:
+    return ctx.dist_to_ball < radius
+
+
+@condition("opponent_near_ball")
+def c_opp_near_ball(ctx: RewardContext, radius: float = 800.0) -> torch.Tensor:
+    return ctx.opp_dist_to_ball < radius
+
+
+@condition("boosting")
+def c_boosting(ctx: RewardContext) -> torch.Tensor:
+    return ctx.cur.car.is_boosting > 0.5
+
+
+@condition("low_boost")
+def c_low_boost(ctx: RewardContext, below: float = 30.0) -> torch.Tensor:
+    return ctx.cur.car.boost < below
+
+
+@condition("supersonic")
+def c_supersonic(ctx: RewardContext) -> torch.Tensor:
+    return ctx.car_speed >= SUPERSONIC_SPEED
+
+
+@condition("touched")
+def c_touched(ctx: RewardContext) -> torch.Tensor:
+    return ctx.touched

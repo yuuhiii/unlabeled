@@ -13,7 +13,8 @@ from typing import Any
 from python.rl_arch import ACTION_DIM_90, build_action_table_90
 from python.rl_profile import TrainingProfile
 from python.rl_profile_schedule import ProfileSchedule
-from python.rl_schema import ResetScenario, ResetSpec, RewardSpec, RewardTerm
+from python.rewards.state import with_state_output
+from python.rl_schema import ResetScenario, ResetSpec, RewardSpec, RewardTerm, make_obs_profile
 
 __all__ = [
     "REWARD_TERM_NAMES",
@@ -235,6 +236,7 @@ def build_d3_profile(
     d_pad: int = 96,
     n_blocks: int = 1,
     checkpoint_dir: str | None = None,
+    with_state: bool = False,
 ) -> TrainingProfile:
     """Build a validated, serializable :class:`TrainingProfile` for D3 1v1."""
     action_table = build_action_table_90().tolist()
@@ -258,10 +260,11 @@ def build_d3_profile(
             "table_rows": ACTION_DIM_90,
             "table": action_table,
         },
-        "observation": {
-            "profile": "nexto",
-            "obs_spec": None,
-        },
+        "observation": (
+            {"profile": "custom", "obs_spec": with_state_output(make_obs_profile("nexto"))}
+            if with_state
+            else {"profile": "nexto", "obs_spec": None}
+        ),
         "reward": {
             "profile": "custom",
             "reward_spec": reward_spec,

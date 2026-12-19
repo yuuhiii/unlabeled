@@ -1,0 +1,123 @@
+# D3 1v1 reward config for the Python reward stack (tools/train_d3_1v1.py --rewards).
+# Every term is [N,2] GPU torch; labels are what the [rewards] log line and stage
+# overrides refer to. List of built-ins: python/rewards/library.py, nyaa~
+#
+# Add your own: put `@reward("my_term")` functions in a module, list it in
+# `imports`, then reference "my_term" below.
+
+imports = []
+device_rewards = false   # the Python stack replaces the profile's GPU-native terms
+
+# ---- outcome -------------------------------------------------------------
+[[term]]
+reward = "goal"
+weight = 10.0
+
+[[term]]
+reward = "goal_speed"
+weight = 2.0
+
+[[term]]
+reward = "save"
+weight = 3.0
+
+[[term]]
+reward = "shot"
+weight = 1.0
+
+[[term]]
+reward = "clear"
+weight = 0.5
+
+# ---- ball control ---------------------------------------------------------
+[[term]]
+reward = "touch"
+weight = 0.15
+
+[[term]]
+label = "air_touch"
+reward = "touch_height"
+weight = 1.0
+params = { power = 1.0 }
+wrap = [{ op = "when", cond = "airborne" }]
+
+[[term]]
+reward = "touch_toward_goal"
+weight = 0.6
+
+[[term]]
+reward = "touch_under_pressure"
+weight = 0.4
+params = { radius = 800.0 }
+
+[[term]]
+reward = "dribble"
+weight = 0.03
+
+[[term]]
+reward = "dribble_under_pressure"
+weight = 0.06
+
+[[term]]
+reward = "air_dribble"
+weight = 0.05
+
+[[term]]
+reward = "ball_velocity_to_goal"
+weight = 0.25
+
+[[term]]
+reward = "kickoff_first_touch"
+weight = 1.0
+
+# ---- movement & boost ----------------------------------------------------
+[[term]]
+reward = "velocity_player_to_ball"
+weight = 0.04
+
+[[term]]
+reward = "speed"
+weight = 0.01
+
+[[term]]
+reward = "boost_pickup_weighted"
+weight = 0.4
+
+[[term]]
+reward = "face_ball"
+weight = 0.004
+
+# ---- defence ---------------------------------------------------------------
+[[term]]
+label = "goal_side_defending"
+reward = "goal_side"
+weight = 0.02
+wrap = [{ op = "when", cond = "ball_own_half" }]
+
+[[term]]
+reward = "shadow"
+weight = 0.015
+
+[[term]]
+reward = "demoed"
+weight = -0.5
+
+[[term]]
+reward = "demo"
+weight = 0.3
+
+# ---- curriculum (stage names come from python/d3_dribble_profile.py) ------
+[stage.stage1_dribble_and_defense]
+goal = 15.0
+save = 3.5
+air_touch = 0.8
+velocity_player_to_ball = 0.03
+
+[stage.stage2_diamond3_1v1_match]
+goal = 20.0
+save = 4.0
+air_touch = 0.5
+touch = 0.08
+velocity_player_to_ball = 0.02
+speed = 0.005
+face_ball = 0.0

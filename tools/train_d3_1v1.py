@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from python.d3_dribble_profile import build_d3_profile, build_d3_schedule
+from python.d3_dribble_profile import REWARD_TERM_NAMES, build_d3_profile, build_d3_schedule
 from python.rl_arch import (
     ACTION_DIM_90,
     NEXTO_KV_DIM,
@@ -41,6 +41,7 @@ from python.rl_arch import (
     build_action_table_90,
 )
 from python.rl_trainer import RLTrainEnv, compute_gae, loss_mask, team_reward
+from python.rewards import STATE_OUTPUT, RewardContext, RewardStack
 
 
 def _set_optimizer_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
@@ -111,6 +112,22 @@ class CompiledPolicy:
         return self._orig_mod.parameters()
 
 
+class PyRewards:
+    """Runs a :class:`RewardStack` on the env's ``state`` output each step (no host syncs)."""
+
+    def __init__(self, stack: RewardStack, env: RLTrainEnv) -> None:
+        self.stack = stack
+        self.prev = env.obs[STATE_OUTPUT].float().clone()
+
+    def __call__(self, out: Any, env: RLTrainEnv) -> torch.Tensor:
+        done = out.done.bool().view(-1, 1, 1)
+        nxt = out.obs[STATE_OUTPUT].float()
+        cur = torch.where(done, env.terminal_obs[STATE_OUTPUT].float(), nxt)
+        r = self.stack(RewardContext(self.prev, cur, out.terminated, out.truncated))
+        self.prev.copy_(nxt)
+        return r
+
+
 class RolloutStorage:
     """Pre-allocated GPU rollout buffers for Nexto dict obs + 90 discrete actions."""
 
@@ -153,6 +170,7 @@ def collect_rollout_fast(
     model: StrikerNet,
     buf: RolloutStorage,
     amp_dtype: torch.dtype | None,
+    py_rewards: PyRewards | None = None,
 ) -> None:
     """Collect rollout in a single actor-critic pass per step (zero host syncs)."""
     model.eval()
@@ -176,6 +194,8 @@ def collect_rollout_fast(
 
         out = env.step(act_2d)
         buf.rewards[t].copy_(out.rewards)
+        if py_rewards is not None:
+            buf.rewards[t].add_(py_rewards(out, env))
         buf.terminated[t].copy_(out.terminated)
         buf.truncated[t].copy_(out.truncated)
 
@@ -459,6 +479,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--eval-interval", type=int, default=25)
     p.add_argument("--save-interval", type=int, default=25)
     p.add_argument("--log-interval", type=int, default=5)
+    p.add_argument("--rewards", default=None,
+                   help="TOML reward config for the Python reward stack (adds a state obs output)")
     p.add_argument("--max-minutes", type=float, default=0.0, help="Graceful stop after N minutes (0=off)")
     return p.parse_args(argv)
 
@@ -503,6 +525,7 @@ def main(argv: list[str] | None = None) -> None:
         d_pad=args.d_pad,
         n_blocks=args.n_blocks,
         checkpoint_dir=str(ckpt_dir),
+        with_state=args.rewards is not None,
     )
     profile.save(ckpt_dir / "profile.json")
 
@@ -552,6 +575,13 @@ def main(argv: list[str] | None = None) -> None:
 
     train_model: Any = CompiledPolicy(model) if args.compile else model
     schedule = build_d3_schedule(args.updates)
+    py_rewards: PyRewards | None = None
+    reward_terms: dict[str, float] = {}
+    if args.rewards:
+        stack = RewardStack.from_toml(args.rewards, device)
+        py_rewards = PyRewards(stack, env)
+        print(f"[rewards] {len(stack.terms)} python terms from {args.rewards} "
+              f"device_rewards={stack.device_rewards}")
     buf = RolloutStorage(args.rollout_steps, env.count, device)
 
     n_params = sum(p.numel() for p in model.parameters())
@@ -572,6 +602,9 @@ def main(argv: list[str] | None = None) -> None:
             if "lr" in hp:
                 _set_optimizer_lr(optimizer, hp["lr"])
             stage_names = [s.get("name", f"u{s['at_update']}") for s in stage_res["applied"]]
+            if py_rewards is not None:
+                for name in stage_names:
+                    py_rewards.stack.set_stage(name)
             print(
                 f"[curriculum] update={update} stage={','.join(stage_names)} "
                 f"hp={hp}"
@@ -579,7 +612,9 @@ def main(argv: list[str] | None = None) -> None:
 
         torch.cuda.synchronize()
         t0 = time.perf_counter()
-        collect_rollout_fast(env, train_model, buf, amp_dtype)
+        if py_rewards is not None and not py_rewards.stack.device_rewards:
+            env.set_reward_weights([0.0] * len(REWARD_TERM_NAMES))
+        collect_rollout_fast(env, train_model, buf, amp_dtype, py_rewards)
         torch.cuda.synchronize()
         t_roll = time.perf_counter()
 
@@ -616,6 +651,10 @@ def main(argv: list[str] | None = None) -> None:
                 f"rew={rew_mean:+.4f} pg={pg:+.4f} vf={vf:.4f} ent={ent:.3f} kl={kl:.4f} "
                 f"live={live_frac:.3f} goals={stats.get('terminated', 0)} t={elapsed_min:.1f}m"
             )
+            if py_rewards is not None:
+                reward_terms = py_rewards.stack.pop_breakdown()
+                top = sorted(reward_terms.items(), key=lambda kv: -abs(kv[1]))[:8]
+                print("  [rewards] " + " ".join(f"{k}={v:+.4f}" for k, v in top))
 
         do_eval = (update % args.eval_interval == 0) or (update == args.updates)
         do_save = (update % args.save_interval == 0) or (update == args.updates)
@@ -661,6 +700,7 @@ def main(argv: list[str] | None = None) -> None:
                             "ent": ent,
                             "kl": kl,
                             "eval": last_eval,
+                            "reward_terms": reward_terms,
                         }
                     )
                     + "\n"
