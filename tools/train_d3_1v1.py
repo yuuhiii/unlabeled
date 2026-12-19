@@ -408,8 +408,12 @@ def evaluate_policy(
     own_half_steps = 0
     goal_side_hits = 0
     total_seat_steps = 0
+    kickoffs = 0
+    kickoff_first = 0
+    kickoff_forward = 0
 
     prev_ball_vel: torch.Tensor | None = None
+    prev_kickoff = torch.zeros((n,), dtype=torch.bool, device=eval_env.rewards.device)
     prev_done = torch.ones((n,), dtype=torch.bool, device=eval_env.rewards.device)
 
     for _ in range(steps):
@@ -450,6 +454,15 @@ def evaluate_policy(
             )
             saves += int(save_hit[:, 0].sum().item())
 
+        # Kickoff resolved: the ball sat still at centre last step and moves now.
+        # The nearer car made the first touch; blue's frame has +y toward orange.
+        ball_speed = torch.linalg.vector_norm(ball_vel[:, 0], dim=-1)
+        resolved = prev_kickoff & ~prev_done & (ball_speed > 1.0)
+        kickoffs += int(resolved.sum().item())
+        kickoff_first += int((resolved & (dist[:, 0] < dist[:, 1])).sum().item())
+        kickoff_forward += int((resolved & (ball_vel[:, 0, 1] > 0.0)).sum().item())
+        prev_kickoff = (ball_pos[:, 0, :2].abs().amax(-1) < 1.0) & (ball_speed < 1.0)
+
         prev_ball_vel = ball_vel.clone()
 
         with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
@@ -484,6 +497,9 @@ def evaluate_policy(
         "touches_per_min": touches / sim_minutes,
         "saves_per_min": saves / sim_minutes,
         "goal_side_pct": 100.0 * goal_side_hits / max(own_half_steps, 1),
+        "kickoffs": float(kickoffs),
+        "kickoff_first_touch_rate": kickoff_first / kickoffs if kickoffs else 0.5,
+        "kickoff_forward_rate": kickoff_forward / kickoffs if kickoffs else 0.5,
     }
 
 
@@ -851,6 +867,8 @@ def main(argv: list[str] | None = None) -> None:
                 last_eval["win_rate_vs_nexto"] = ev_n["win_rate_vs_prev"]
                 last_eval["goals_for_vs_nexto"] = ev_n["blue_goals"]
                 last_eval["goals_against_vs_nexto"] = ev_n["orange_goals"]
+                last_eval["kickoff_win_vs_nexto"] = ev_n["kickoff_first_touch_rate"]
+                last_eval["kickoff_forward_vs_nexto"] = ev_n["kickoff_forward_rate"]
                 pool.record(None, ev_n["win_rate_vs_prev"], int(ev_n["blue_goals"] + ev_n["orange_goals"]))
             snap = pool.pick(rng)
             if snap is not None:
@@ -897,6 +915,8 @@ def main(argv: list[str] | None = None) -> None:
                 f"goal_side={last_eval['goal_side_pct']:.1f}% "
                 + (f"vs_nexto={100 * last_eval['win_rate_vs_nexto']:.0f}% "
                    f"({last_eval['goals_for_vs_nexto']:.0f}-{last_eval['goals_against_vs_nexto']:.0f}) "
+                   f"kick_vs_nexto={100 * last_eval['kickoff_win_vs_nexto']:.0f}%/"
+                   f"{100 * last_eval['kickoff_forward_vs_nexto']:.0f}% "
                    if "win_rate_vs_nexto" in last_eval else "")
                 + f"{'(NEW BEST)' if is_best else ''}"
             )

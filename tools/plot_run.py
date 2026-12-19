@@ -45,6 +45,8 @@ EVAL_PANELS = [
     ("saves_per_min", "Saves per minute", 1.0),
     ("goal_side_pct", "Goal-side when defending (%)", 1.0),
     ("win_rate_vs_nexto", "Goal share vs Nexto (%)", 100.0),
+    ("kickoff_win_vs_nexto", "Kickoff first touch vs Nexto (%)", 100.0),
+    ("kickoff_forward_vs_nexto", "Kickoff ball to Nexto's half (%)", 100.0),
     ("win_rate_vs_pool", "Goal share vs past selves (%)", 100.0),
     ("elo", "Elo (Nexto = 1500)", 1.0),
 ]
