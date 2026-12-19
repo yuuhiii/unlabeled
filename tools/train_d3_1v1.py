@@ -85,6 +85,11 @@ def _extract_nexto_kinematics(
     return car_pos, ball_pos, ball_vel, car_ball_dist, on_ground, boost
 
 
+# Rollout obs are stored in fp16: half the gather/cast traffic in PPO, and the
+# policy acts on the same rounded obs it later trains on, so ratios stay exact.
+OBS_DTYPE = torch.float16
+
+
 class RolloutStorage:
     """Pre-allocated GPU rollout buffers for Nexto dict obs + 90 discrete actions."""
 
@@ -93,9 +98,10 @@ class RolloutStorage:
         self.n_envs = n_envs
         f32 = {"dtype": torch.float32, "device": device}
         u8 = {"dtype": torch.uint8, "device": device}
-        self.q = torch.empty((t_steps, n_envs, 2, NEXTO_Q_DIM), **f32)
+        obs = {"dtype": OBS_DTYPE, "device": device}
+        self.q = torch.empty((t_steps, n_envs, 2, NEXTO_Q_DIM), **obs)
         self.kv = torch.empty(
-            (t_steps, n_envs, 2, NEXTO_KV_TOKENS, NEXTO_KV_DIM), **f32
+            (t_steps, n_envs, 2, NEXTO_KV_TOKENS, NEXTO_KV_DIM), **obs
         )
         self.actions = torch.empty((t_steps, n_envs, 2), dtype=torch.int64, device=device)
         self.logp = torch.empty((t_steps, n_envs, 2), **f32)
@@ -111,9 +117,13 @@ def _seat_obs(obs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     kv = obs["kv"]
     n = q.shape[0]
     return {
-        "q": q.reshape(n * 2, NEXTO_Q_DIM),
-        "kv": kv.reshape(n * 2, NEXTO_KV_TOKENS, NEXTO_KV_DIM),
+        "q": q.reshape(n * 2, NEXTO_Q_DIM).float(),
+        "kv": kv.reshape(n * 2, NEXTO_KV_TOKENS, NEXTO_KV_DIM).float(),
     }
+
+
+def _rounded(obs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    return {k: v.to(OBS_DTYPE) for k, v in obs.items()}
 
 
 @torch.no_grad()
@@ -134,7 +144,9 @@ def collect_rollout_fast(
         buf.kv[t].copy_(cur_obs["kv"])
 
         with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
-            actions, logp, values = model.act_and_value(_seat_obs(cur_obs))
+            actions, logp, values = model.act_and_value(
+                _seat_obs({"q": buf.q[t], "kv": buf.kv[t]})
+            )
 
         act_2d = actions.reshape(n, 2).contiguous()
         buf.actions[t].copy_(act_2d)
@@ -158,7 +170,7 @@ def collect_rollout_fast(
     # Bootstrap from the next step's value (already computed by act_and_value),
     # except truncated rows, which keep V(terminal_obs) from above.
     with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
-        v_last = model.value(_seat_obs(cur_obs)).reshape(n, 2)
+        v_last = model.value(_seat_obs(_rounded(cur_obs))).reshape(n, 2)
     shifted = torch.cat((buf.values[1:], v_last.float().unsqueeze(0)), dim=0)
     trunc = buf.truncated.bool().unsqueeze(-1) & env.collect_final_obs
     buf.next_values.copy_(torch.where(trunc, buf.next_values, shifted))
@@ -209,7 +221,7 @@ def ppo_update_fast(
         perm = torch.randperm(batch, device=b_logp.device)
         for start in range(0, batch, minibatch_size):
             idx = perm[start : start + minibatch_size]
-            mb_obs = {"q": b_q[idx], "kv": b_kv[idx]}
+            mb_obs = {"q": b_q[idx].float(), "kv": b_kv[idx].float()}
             mb_act = b_act[idx]
             mb_old_logp = b_logp[idx]
             mb_adv = b_adv[idx]
@@ -404,7 +416,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--eval-count", type=int, default=256, help="Parallel eval arenas")
     p.add_argument("--rollout-steps", type=int, default=32)
     p.add_argument("--updates", type=int, default=600)
-    p.add_argument("--epochs", type=int, default=3)
+    p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--minibatch-size", type=int, default=32768)
     p.add_argument("--lr", type=float, default=3.0e-4)
     p.add_argument("--gamma", type=float, default=0.995)
@@ -416,7 +428,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ticks", type=int, default=8)
     p.add_argument("--d-model", type=int, default=384)
     p.add_argument("--d-pad", type=int, default=128)
-    p.add_argument("--n-heads", type=int, default=4)
     p.add_argument("--n-blocks", type=int, default=2)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device-index", type=int, default=0)
@@ -469,7 +480,6 @@ def main(argv: list[str] | None = None) -> None:
         device_index=args.device_index,
         d_model=args.d_model,
         d_pad=args.d_pad,
-        n_heads=args.n_heads,
         n_blocks=args.n_blocks,
         checkpoint_dir=str(ckpt_dir),
     )
@@ -484,7 +494,6 @@ def main(argv: list[str] | None = None) -> None:
         device_index=args.device_index,
         d_model=args.d_model,
         d_pad=args.d_pad,
-        n_heads=args.n_heads,
         n_blocks=args.n_blocks,
     )
     eval_env = RLTrainEnv.from_profile(eval_profile)
@@ -495,7 +504,6 @@ def main(argv: list[str] | None = None) -> None:
         action_dim=ACTION_DIM_90,
         d_model=args.d_model,
         d_pad=args.d_pad,
-        n_heads=args.n_heads,
         n_blocks=args.n_blocks,
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, eps=1e-5, weight_decay=1e-4)

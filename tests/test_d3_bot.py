@@ -166,26 +166,27 @@ class PacketAdapterTest(unittest.TestCase):
         self.assertEqual(pa.seat_players(packet, 1), (1, 0))
 
 
-class PadAttentionTest(unittest.TestCase):
-    def test_einsum_attention_matches_sdpa_reference(self):
+class StrikerNetTest(unittest.TestCase):
+    def test_orange_mirror_gives_same_logits_and_value(self):
         import torch
-        import torch.nn.functional as F
         from rl_arch import StrikerNet
 
         torch.manual_seed(0)
         net = StrikerNet().eval()
-        b = 16
-        core = torch.randn(b, net.d_model)
-        pads = torch.randn(b, 34, 24)
-        q = net.pad_q(core).view(b, 1, net.n_heads, net.head_dim).transpose(1, 2)
-        kvp = net.pad_kv(pads).view(b, 34, 2, net.n_heads, net.head_dim)
-        ref = F.scaled_dot_product_attention(
-            q, kvp[:, :, 0].transpose(1, 2), kvp[:, :, 1].transpose(1, 2))
-        ref = ref.transpose(1, 2).reshape(b, net.d_pad)
-        qe = net.pad_q(core).view(b, net.n_heads, net.head_dim)
-        s = torch.einsum("bhd,bthd->bht", qe, kvp[:, :, 0]) * net.head_dim ** -0.5
-        out = torch.einsum("bht,bthd->bhd", torch.softmax(s, -1), kvp[:, :, 1])
-        torch.testing.assert_close(out.reshape(b, net.d_pad), ref, atol=1e-5, rtol=1e-5)
+        rng = np.random.default_rng(5)
+        qs, kvs = [], []
+        for _ in range(16):
+            a = rand_arena(rng)
+            prev = rng.uniform(-1, 1, 8).astype(np.float32)
+            for arena, seat in ((a, 0), (mirror_arena(a), 1)):
+                q, kv = no.build_obs(arena, seat, prev)
+                qs.append(q)
+                kvs.append(kv)
+        obs = {"q": torch.from_numpy(np.stack(qs)), "kv": torch.from_numpy(np.stack(kvs))}
+        with torch.no_grad():
+            logits, value = net.forward_all(obs)
+        torch.testing.assert_close(logits[0::2], logits[1::2], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(value[0::2], value[1::2], atol=1e-4, rtol=1e-4)
 
     def test_forward_is_deterministic_and_finite(self):
         import torch

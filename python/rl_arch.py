@@ -33,6 +33,8 @@ NEXTO_Q_DIM = 32
 NEXTO_KV_TOKENS = 37
 NEXTO_KV_DIM = 24
 NEXTO_FLAT_DIM = NEXTO_Q_DIM + NEXTO_KV_TOKENS * NEXTO_KV_DIM  # 920
+NUM_PADS = NEXTO_KV_TOKENS - 3
+PAD_FIELDS = [5, 6, 7, 20, 21]  # yaw-local pos xyz, size, active
 
 
 def build_action_table_90() -> np.ndarray:
@@ -117,8 +119,9 @@ class StrikerNet(nn.Module):
     - Appends 8 physics-aligned geometric interaction features (car-ball
       distance, yaw-local relative ball velocity, opp-to-ball vector, opp
       distance) for crisp ground/air dribble control and challenge timing.
-    - Replaces full 37x37 self-attention with single-query 4-head cross-
-      attention over the 34 boost pads (>97% fewer attention FLOPs).
+    - Encodes the 34 boost pads as one flat vector (position, size, active
+      per pad) through a single linear layer. Pad order is fixed per seat, so
+      the orange seat reverses it to keep blue/orange situations identical.
     - Uses split Pre-Norm Residual Actor and Critic trunks so value-loss
       gradients never interfere with policy precision.
     """
@@ -131,18 +134,13 @@ class StrikerNet(nn.Module):
         *,
         d_model: int = 384,
         d_pad: int = 128,
-        n_heads: int = 4,
         n_blocks: int = 2,
     ) -> None:
         super().__init__()
-        if d_pad % n_heads != 0:
-            raise ValueError(f"d_pad ({d_pad}) must be divisible by n_heads ({n_heads})")
         self.action_dim = int(action_dim)
         self.d_model = int(d_model)
         self.d_pad = int(d_pad)
-        self.n_heads = int(n_heads)
         self.n_blocks = int(n_blocks)
-        self.head_dim = self.d_pad // self.n_heads
 
         # Core input: q[32] + self_yaw[24] + opp_yaw[24] + ball_yaw[24] + geom[8] = 112
         core_in = NEXTO_Q_DIM + 3 * NEXTO_KV_DIM + 8
@@ -152,10 +150,12 @@ class StrikerNet(nn.Module):
             nn.SiLU(),
         )
 
-        # Single-query cross-attention from core state to 34 boost pads.
-        self.pad_q = _ortho_init(nn.Linear(self.d_model, self.d_pad), gain=1.0)
-        self.pad_kv = _ortho_init(nn.Linear(NEXTO_KV_DIM, 2 * self.d_pad), gain=1.0)
-        self.pad_norm = nn.LayerNorm(self.d_pad)
+        # Flat pad encoder: 34 pads x (pos xyz, size, active) -> d_pad.
+        self.pad_in = nn.Sequential(
+            _ortho_init(nn.Linear(NUM_PADS * len(PAD_FIELDS), self.d_pad), gain=math.sqrt(2.0)),
+            nn.LayerNorm(self.d_pad),
+            nn.SiLU(),
+        )
 
         # Fuse core state + pad context.
         self.fuse = nn.Sequential(
@@ -183,7 +183,7 @@ class StrikerNet(nn.Module):
             "action_dim": self.action_dim,
             "d_model": self.d_model,
             "d_pad": self.d_pad,
-            "n_heads": self.n_heads,
+            "pad_encoder": "flat",
             "n_blocks": self.n_blocks,
         }
 
@@ -193,7 +193,6 @@ class StrikerNet(nn.Module):
             action_dim=int(cfg.get("action_dim", ACTION_DIM_90)),
             d_model=int(cfg.get("d_model", 384)),
             d_pad=int(cfg.get("d_pad", 128)),
-            n_heads=int(cfg.get("n_heads", 4)),
             n_blocks=int(cfg.get("n_blocks", 2)),
         )
 
@@ -213,7 +212,8 @@ class StrikerNet(nn.Module):
         self_tok = torch.where(is_tok0_self, kv[:, 0], kv[:, 1])
         opp_tok = torch.where(is_tok0_self, kv[:, 1], kv[:, 0])
         ball_tok = kv[:, 2]
-        pad_toks = kv[:, 3:NEXTO_KV_TOKENS]  # [B, 34, 24]
+        pad_toks = kv[:, 3:NEXTO_KV_TOKENS, PAD_FIELDS]  # [B, 34, 5]
+        pad_toks = torch.where(is_tok0_self.unsqueeze(-1), pad_toks, pad_toks.flip(1))
 
         # Physics-aligned geometric interaction cues (all yaw-local, already scaled / 2300).
         ball_pos = ball_tok[:, 5:8]
@@ -231,18 +231,7 @@ class StrikerNet(nn.Module):
         )
         core = self.core_in(core_feat)  # [B, d_model]
 
-        # 4-head single-query boost-pad cross-attention as plain einsums:
-        # SDPA routes a 1-query x 34-key problem to FlashAttention, which spent
-        # ~45% of a PPO step there; this is the same math, several times faster.
-        bsz = core.shape[0]
-        q_pad = self.pad_q(core).view(bsz, self.n_heads, self.head_dim)
-        kv_pad = self.pad_kv(pad_toks).view(bsz, 34, 2, self.n_heads, self.head_dim)
-        k_pad, v_pad = kv_pad.unbind(2)
-        scores = torch.einsum("bhd,bthd->bht", q_pad, k_pad) * (self.head_dim ** -0.5)
-        weights = torch.softmax(scores.float(), dim=-1).to(v_pad.dtype)
-        pad_ctx = torch.einsum("bht,bthd->bhd", weights, v_pad)
-        pad_ctx = self.pad_norm(pad_ctx.reshape(bsz, self.d_pad))
-
+        pad_ctx = self.pad_in(pad_toks.reshape(pad_toks.shape[0], -1))
         return self.fuse(torch.cat((core, pad_ctx), dim=-1))
 
     def forward_all(
@@ -305,7 +294,6 @@ def build_striker_net(
     action_dim: int = ACTION_DIM_90,
     d_model: int = 384,
     d_pad: int = 128,
-    n_heads: int = 4,
     n_blocks: int = 2,
     **_unused: Any,
 ) -> StrikerNet:
@@ -314,6 +302,5 @@ def build_striker_net(
         action_dim=action_dim,
         d_model=d_model,
         d_pad=d_pad,
-        n_heads=n_heads,
         n_blocks=n_blocks,
     )
