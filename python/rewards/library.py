@@ -330,8 +330,14 @@ def air_dribble(ctx: RewardContext) -> torch.Tensor:
 
 @reward("touch_under_pressure")
 def touch_under_pressure(ctx: RewardContext, radius: float = 800.0) -> torch.Tensor:
-    """Win the ball while the opponent is close (50/50s, keeping control)."""
-    return _f(ctx.touched & (ctx.opp_dist_to_ball < radius))
+    """Take the ball off a nearby opponent: a touch right after they were nearer to it.
+
+    An event, not a state: carrying the ball beside the opponent touches it every
+    step, and paying each of those made dribbling next to them worth ~100x a goal.
+    """
+    prev_d = _norm(ctx.prev.car.pos - ctx.prev.ball_pos)
+    prev_opp_d = _norm(ctx.prev.opp.pos - ctx.prev.ball_pos)
+    return _f(ctx.touched & (ctx.opp_dist_to_ball < radius) & (prev_opp_d < prev_d))
 
 
 @reward("constant")

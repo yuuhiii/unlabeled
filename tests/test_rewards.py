@@ -154,6 +154,18 @@ class StackTest(unittest.TestCase):
         torch.testing.assert_close(k[:, 0], -k[:, 1])
         self.assertTrue(bool((k.abs() > 0).all()))
 
+    def test_touch_under_pressure_pays_only_on_winning_the_ball(self):
+        cur = blank(2)
+        cur[..., EVENT_OFFSET + 1] = 0.0           # seat 0 touches this step ...
+        cur[:, 0, 1] = 150.0                       # ... ball 150 uu ahead
+        cur[:, 0, OPP_OFFSET + 1] = 500.0          # opponent 350 uu from the ball
+        prev = blank(2)
+        prev[:, 0, 1] = 150.0
+        prev[0, 0, OPP_OFFSET + 1] = 500.0         # arena 0: we already had it (carry)
+        prev[1, 0, OPP_OFFSET + 1] = 200.0         # arena 1: opponent was nearer (steal)
+        r = REWARDS["touch_under_pressure"](ctx(prev, cur))[:, 0]
+        torch.testing.assert_close(r, torch.tensor([0.0, 1.0]))
+
     def test_goal_aggressive_and_aerial_touch(self):
         prev, cur = blank(2), blank(2)
         c = RewardContext(prev, cur, torch.tensor([1, 0]), torch.zeros(2, dtype=torch.bool))
