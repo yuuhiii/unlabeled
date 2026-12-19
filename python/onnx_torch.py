@@ -132,7 +132,7 @@ class OnnxTorch(torch.nn.Module):
     # ---- shape -------------------------------------------------------------
     def _Shape(self, x, a):
         s = list(x[0].shape)[a.get("start", 0):a.get("end", None)]
-        return torch.tensor(s, dtype=torch.int64)
+        return torch.tensor(s, dtype=torch.int64, device=x[0].device)
     def _Reshape(self, x, a):
         shape = _ints(x[1])
         if not a.get("allowzero", 0):
