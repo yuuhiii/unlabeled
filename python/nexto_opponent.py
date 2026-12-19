@@ -8,11 +8,37 @@ profile now trains on that same table :3
 
 from __future__ import annotations
 
+import io
+import zipfile
 from pathlib import Path
 
 import torch
 
 NEXTO_TOKENS = 37
+_CPU_PIN = b'device=torch.device("cpu")'
+
+
+def load_nexto_actor(model_path: str | Path, device: torch.device) -> torch.jit.ScriptModule:
+    """Load Nexto's TorchScript actor on ``device``.
+
+    The archive was traced on CPU and its ControlsPredictorDot code pins one constant
+    with ``device=torch.device("cpu")``, so plain ``map_location="cuda"`` fails with a
+    cpu/cuda addmm mismatch. Rewrite that literal to the target device in memory.
+    """
+    src = io.BytesIO(Path(model_path).read_bytes())
+    out = io.BytesIO()
+    patched = 0
+    with zipfile.ZipFile(src) as zin, zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename.endswith(".py") and _CPU_PIN in data:
+                data = data.replace(_CPU_PIN, f'device=torch.device("{device}")'.encode())
+                patched += 1
+            zout.writestr(info, data)
+    if device.type != "cpu" and patched == 0:
+        raise RuntimeError("Nexto archive layout changed: CPU device pin not found")
+    out.seek(0)
+    return torch.jit.load(out, map_location=device).eval()
 
 
 class NextoOpponent:
@@ -21,7 +47,7 @@ class NextoOpponent:
     def __init__(self, model_path: str | Path, device: torch.device | str = "cuda",
                  deterministic: bool = True) -> None:
         self.device = torch.device(device)
-        self.actor = torch.jit.load(str(model_path), map_location=self.device).eval()
+        self.actor = load_nexto_actor(model_path, self.device)
         self.deterministic = deterministic  # Nexto's RLBot default is beta=1 (argmax)
 
     def eval(self) -> "NextoOpponent":
