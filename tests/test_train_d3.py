@@ -111,6 +111,39 @@ class LiveGoalTest(unittest.TestCase):
         self.assertNotIn("live_for_vs_pool", live)
 
 
+class InPlaceStateEnv(FakeEnv):
+    """Like the real simulator: every step rewrites one persistent state buffer in place."""
+
+    def __init__(self):
+        super().__init__({})
+        self.state = torch.zeros((N, 2, 4))
+        self.obs = {**self.obs, "state": self.state}
+
+    def step(self, actions):
+        out = super().step(actions)
+        self.state.add_(1.0)
+        self.obs = {**self.obs, "state": self.state}
+        done = torch.zeros(N, dtype=torch.uint8)
+        return NS(obs=self.obs, rewards=out.rewards, terminated=done, truncated=out.truncated, done=done)
+
+
+class RecordingSlide:
+    def __init__(self):
+        self.seen = []
+
+    def bonus(self, actions, prev, cur, done):
+        self.seen.append((prev[0, 0, 0].item(), cur[0, 0, 0].item()))
+        return torch.zeros(actions.shape)
+
+
+class SlideStateTest(unittest.TestCase):
+    def test_bonus_sees_the_state_before_the_step_not_the_live_buffer(self):
+        slide = RecordingSlide()
+        td.collect_rollout_fast(InPlaceStateEnv(), FakeModel(), td.RolloutStorage(3, N, torch.device("cpu")),
+                                None, slide=slide)
+        self.assertEqual(slide.seen, [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)])
+
+
 class HighVramFlagTest(unittest.TestCase):
     def test_presets_and_explicit_override(self):
         a = td.parse_args([])

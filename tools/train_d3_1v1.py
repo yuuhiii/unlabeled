@@ -286,7 +286,8 @@ def collect_rollout_fast(
         buf.logp[t].copy_(logp.reshape(n, 2))
         buf.values[t].copy_(values.reshape(n, 2))
 
-        prev_state = cur_obs["state"] if slide is not None else None
+        # The simulator rewrites its state buffer in place on step(): snapshot it first.
+        prev_state = cur_obs["state"].clone() if slide is not None else None
         out = env.step(act_2d)
         buf.rewards[t].copy_(out.rewards)
         if prev_state is not None:
