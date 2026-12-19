@@ -90,10 +90,15 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--steps", type=int, default=30)
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--d-model", type=int, default=384)
+    p.add_argument("--d-pad", type=int, default=128)
+    p.add_argument("--n-blocks", type=int, default=2)
     p.add_argument("--out-json", default=None)
     args = p.parse_args(argv)
 
-    raw = td.StrikerNet().cuda()
+    raw = td.StrikerNet(d_model=args.d_model, d_pad=args.d_pad, n_blocks=args.n_blocks).cuda()
+    print(f"StrikerNet d_model={args.d_model} d_pad={args.d_pad} n_blocks={args.n_blocks} "
+          f"params={sum(p.numel() for p in raw.parameters()):,}")
     model = td.CompiledPolicy(raw) if args.compile else raw
     report: dict[str, object] = {"rollout": {}, "train_step_ms": {}}
     for count in (int(c) for c in args.counts.split(",")):
