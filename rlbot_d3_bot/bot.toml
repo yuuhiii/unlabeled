@@ -1,0 +1,11 @@
+[settings]
+name = "D3 Striker"
+agent_id = "rlch/d3-striker"
+run_command = "python bot.py"
+run_command_linux = "python3 bot.py"
+
+[details]
+description = "1v1 StrikerNet PPO bot trained on rocketsim_cuda: ground and air dribbles, positioning, saves."
+developer = "rlch"
+language = "python"
+tags = ["1v1"]

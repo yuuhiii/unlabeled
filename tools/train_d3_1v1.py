@@ -1,0 +1,682 @@
+"""Fast GPU PPO trainer for the Diamond 3 1v1 StrikerNet bot.
+
+Built on ``RLTrainEnv.from_profile`` + ``StrikerNet`` + ``ProfileSchedule``:
+- Single-pass actor-critic forward (``act_and_value`` / ``evaluate_actions_and_value``)
+- Native CUDA ``bfloat16`` AMP (with fp32 fallback) + optional ``torch.compile``
+- Live 3-stage curriculum shifting drills -> match play without env rebuilds
+- Periodic automated eval metrics directly from GPU ``nexto`` observations:
+  goals/min, ground dribble carry %, air dribble control/touches, defensive
+  saves, own-half goal-side positioning %, and win rate vs previous snapshot
+- Atomic Google Drive checkpointing (``latest.pt``, ``best.pt``, ``metrics.jsonl``)
+  and seamless ``--resume`` for unattended 1-2 hr Colab L4 runs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from python.d3_dribble_profile import build_d3_profile, build_d3_schedule
+from python.rl_arch import (
+    ACTION_DIM_90,
+    NEXTO_KV_DIM,
+    NEXTO_KV_TOKENS,
+    NEXTO_Q_DIM,
+    StrikerNet,
+    build_action_table_90,
+)
+from python.rl_trainer import RLTrainEnv, compute_gae, loss_mask, team_reward
+
+
+def _set_optimizer_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
+    for group in optimizer.param_groups:
+        group["lr"] = float(lr)
+
+
+def _extract_nexto_kinematics(
+    q: torch.Tensor, kv: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Recover team-mirrored car/ball kinematics from ``nexto`` obs on GPU.
+
+    Returns ``(car_pos, ball_pos, ball_vel, car_ball_dist, on_ground, boost)``
+    each with leading shape ``[N, 2, ...]`` in each seat's team-mirrored frame
+    (own goal at ``y = -5120``, opponent goal at ``y = +5120``).
+    """
+    car_pos = q[..., 5:8] * 2300.0
+    fwd = q[..., 11:14]
+    on_ground = q[..., 22] > 0.5
+    boost = q[..., 20] * 100.0
+
+    # Ball token is always kv[:, :, 2] in yaw-local frame (theta = atan2(fwd.x, fwd.y)).
+    ball_rel_yaw = kv[..., 2, 5:8] * 2300.0
+    ball_vel_yaw = kv[..., 2, 8:11] * 2300.0
+    car_ball_dist = torch.linalg.vector_norm(ball_rel_yaw, dim=-1)
+
+    theta = torch.atan2(fwd[..., 0], fwd[..., 1])
+    ct = torch.cos(theta)
+    st = torch.sin(theta)
+
+    # Inverse of rotate_yaw_xy: (ct*rx + st*ry, -st*rx + ct*ry)
+    rx, ry, rz = ball_rel_yaw[..., 0], ball_rel_yaw[..., 1], ball_rel_yaw[..., 2]
+    ball_x = car_pos[..., 0] + (ct * rx + st * ry)
+    ball_y = car_pos[..., 1] + (-st * rx + ct * ry)
+    ball_z = car_pos[..., 2] + rz
+    ball_pos = torch.stack((ball_x, ball_y, ball_z), dim=-1)
+
+    vx, vy, vz = ball_vel_yaw[..., 0], ball_vel_yaw[..., 1], ball_vel_yaw[..., 2]
+    bvx = ct * vx + st * vy
+    bvy = -st * vx + ct * vy
+    ball_vel = torch.stack((bvx, bvy, vz), dim=-1)
+    return car_pos, ball_pos, ball_vel, car_ball_dist, on_ground, boost
+
+
+class RolloutStorage:
+    """Pre-allocated GPU rollout buffers for Nexto dict obs + 90 discrete actions."""
+
+    def __init__(self, t_steps: int, n_envs: int, device: torch.device) -> None:
+        self.t_steps = t_steps
+        self.n_envs = n_envs
+        f32 = {"dtype": torch.float32, "device": device}
+        u8 = {"dtype": torch.uint8, "device": device}
+        self.q = torch.empty((t_steps, n_envs, 2, NEXTO_Q_DIM), **f32)
+        self.kv = torch.empty(
+            (t_steps, n_envs, 2, NEXTO_KV_TOKENS, NEXTO_KV_DIM), **f32
+        )
+        self.actions = torch.empty((t_steps, n_envs, 2), dtype=torch.int64, device=device)
+        self.logp = torch.empty((t_steps, n_envs, 2), **f32)
+        self.values = torch.empty((t_steps, n_envs, 2), **f32)
+        self.rewards = torch.empty((t_steps, n_envs, 2), **f32)
+        self.next_values = torch.empty((t_steps, n_envs, 2), **f32)
+        self.terminated = torch.empty((t_steps, n_envs), **u8)
+        self.truncated = torch.empty((t_steps, n_envs), **u8)
+
+
+def _seat_obs(obs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    q = obs["q"]
+    kv = obs["kv"]
+    n = q.shape[0]
+    return {
+        "q": q.reshape(n * 2, NEXTO_Q_DIM),
+        "kv": kv.reshape(n * 2, NEXTO_KV_TOKENS, NEXTO_KV_DIM),
+    }
+
+
+@torch.no_grad()
+def collect_rollout_fast(
+    env: RLTrainEnv,
+    model: StrikerNet,
+    buf: RolloutStorage,
+    amp_dtype: torch.dtype | None,
+) -> None:
+    """Collect rollout in a single actor-critic pass per step (zero host syncs)."""
+    model.eval()
+    n = env.count
+    use_amp = amp_dtype is not None
+    cur_obs = env.obs
+
+    for t in range(buf.t_steps):
+        buf.q[t].copy_(cur_obs["q"])
+        buf.kv[t].copy_(cur_obs["kv"])
+
+        with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
+            actions, logp, values = model.act_and_value(_seat_obs(cur_obs))
+
+        act_2d = actions.reshape(n, 2).contiguous()
+        buf.actions[t].copy_(act_2d)
+        buf.logp[t].copy_(logp.reshape(n, 2))
+        buf.values[t].copy_(values.reshape(n, 2))
+
+        out = env.step(act_2d)
+        buf.rewards[t].copy_(out.rewards)
+        buf.terminated[t].copy_(out.terminated)
+        buf.truncated[t].copy_(out.truncated)
+
+        cur_obs = out.obs
+        with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
+            v_next = model.value(_seat_obs(cur_obs)).reshape(n, 2)
+            if env.collect_final_obs:
+                v_term = model.value(_seat_obs(env.terminal_obs)).reshape(n, 2)
+                bootstrap = torch.where(
+                    out.truncated.bool().unsqueeze(-1), v_term, v_next
+                )
+            else:
+                bootstrap = v_next
+        buf.next_values[t].copy_(bootstrap)
+
+
+def ppo_update_fast(
+    model: StrikerNet,
+    optimizer: torch.optim.Optimizer,
+    buf: RolloutStorage,
+    *,
+    epochs: int,
+    minibatch_size: int,
+    gamma: float,
+    lam: float,
+    clip_eps: float,
+    vf_coef: float,
+    ent_coef: float,
+    grad_clip: float,
+    amp_dtype: torch.dtype | None,
+) -> tuple[float, float, float, float]:
+    """Run PPO epochs with single-pass actor+critic eval and return mean stats."""
+    advantages, returns = compute_gae(
+        buf.rewards,
+        buf.values,
+        buf.terminated,
+        buf.truncated,
+        buf.next_values,
+        gamma=gamma,
+        lam=lam,
+    )
+    batch = buf.t_steps * buf.n_envs * 2
+    b_q = buf.q.reshape(batch, NEXTO_Q_DIM)
+    b_kv = buf.kv.reshape(batch, NEXTO_KV_TOKENS, NEXTO_KV_DIM)
+    b_act = buf.actions.reshape(batch)
+    b_logp = buf.logp.reshape(batch)
+    b_adv = advantages.reshape(batch)
+    b_ret = returns.reshape(batch)
+    b_adv = (b_adv - b_adv.mean()) / (b_adv.std(unbiased=False) + 1e-8)
+
+    model.train()
+    use_amp = amp_dtype is not None
+    pg_losses: list[torch.Tensor] = []
+    vf_losses: list[torch.Tensor] = []
+    entropies: list[torch.Tensor] = []
+    approx_kls: list[torch.Tensor] = []
+
+    for _ in range(epochs):
+        perm = torch.randperm(batch, device=b_logp.device)
+        for start in range(0, batch, minibatch_size):
+            idx = perm[start : start + minibatch_size]
+            mb_obs = {"q": b_q[idx], "kv": b_kv[idx]}
+            mb_act = b_act[idx]
+            mb_old_logp = b_logp[idx]
+            mb_adv = b_adv[idx]
+            mb_ret = b_ret[idx]
+
+            with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
+                new_logp, entropy, new_val = model.evaluate_actions_and_value(mb_obs, mb_act)
+                log_ratio = new_logp - mb_old_logp
+                ratio = torch.exp(log_ratio)
+                surr1 = ratio * mb_adv
+                surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * mb_adv
+                pg_loss = -torch.min(surr1, surr2).mean()
+                vf_loss = F.mse_loss(new_val, mb_ret)
+                ent_mean = entropy.mean()
+                loss = pg_loss + vf_coef * vf_loss - ent_coef * ent_mean
+
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            optimizer.step()
+
+            pg_losses.append(pg_loss.detach())
+            vf_losses.append(vf_loss.detach())
+            entropies.append(ent_mean.detach())
+            approx_kls.append(((ratio - 1.0) - log_ratio).mean().detach())
+
+    return (
+        torch.stack(pg_losses).mean().item(),
+        torch.stack(vf_losses).mean().item(),
+        torch.stack(entropies).mean().item(),
+        torch.stack(approx_kls).mean().item(),
+    )
+
+
+@torch.no_grad()
+def evaluate_policy(
+    eval_env: RLTrainEnv,
+    model: StrikerNet,
+    opponent: StrikerNet | None,
+    *,
+    steps: int = 120,
+    amp_dtype: torch.dtype | None = None,
+) -> dict[str, float]:
+    """Run deterministic/low-noise eval and compute D3 1v1 skill metrics.
+
+    Metrics returned:
+    - ``goals_per_min``: total goals per simulated game-minute
+    - ``win_rate_vs_prev``: Blue (live) goal share vs Orange (previous snapshot)
+    - ``ground_dribble_pct``: % of steps carrying ball on roof/ground (<220 uu, z in [108,265])
+    - ``air_dribble_pct``: % of steps controlling ball airborne (<260 uu, z >= 280)
+    - ``air_touches_per_min``: high-altitude airborne ball touches per game-minute
+    - ``saves_per_min``: own-box ball deflections reversing velocity away from own net
+    - ``goal_side_pct``: % of own-half defensive steps positioned goal-side of ball
+    """
+    model.eval()
+    if opponent is not None:
+        opponent.eval()
+    use_amp = amp_dtype is not None
+    eval_env.reset()
+    n = eval_env.count
+    ticks = eval_env.ticks
+    dt_step = ticks / 120.0
+
+    blue_goals = 0
+    orange_goals = 0
+    ground_dribble_hits = 0
+    air_dribble_hits = 0
+    air_touches = 0
+    saves = 0
+    own_half_steps = 0
+    goal_side_hits = 0
+    total_seat_steps = 0
+
+    prev_ball_vel: torch.Tensor | None = None
+    prev_done = torch.ones((n,), dtype=torch.bool, device=eval_env.rewards.device)
+
+    for _ in range(steps):
+        obs = eval_env.obs
+        car_pos, ball_pos, ball_vel, dist, on_ground, _ = _extract_nexto_kinematics(
+            obs["q"], obs["kv"]
+        )
+
+        # Ground dribble: on ground, ball close & elevated onto roof/hood
+        g_drib = on_ground & (dist < 220.0) & (ball_pos[..., 2] >= 108.0) & (ball_pos[..., 2] <= 265.0)
+        # Air dribble: airborne, ball close & above 280 uu
+        a_drib = (~on_ground) & (dist < 260.0) & (ball_pos[..., 2] >= 280.0)
+        # Own-half goal-side shadow defense
+        in_own_half = ball_pos[..., 1] < -400.0
+        goal_side = in_own_half & (car_pos[..., 1] < ball_pos[..., 1])
+
+        ground_dribble_hits += int(g_drib[:, 0].sum().item())
+        air_dribble_hits += int(a_drib[:, 0].sum().item())
+        own_half_steps += int(in_own_half[:, 0].sum().item())
+        goal_side_hits += int(goal_side[:, 0].sum().item())
+        total_seat_steps += n
+
+        if prev_ball_vel is not None:
+            valid = ~prev_done
+            dv = torch.linalg.vector_norm(ball_vel - prev_ball_vel, dim=-1)
+            # Air touch: sudden ball impulse while car is airborne and near high ball
+            a_touch = valid.unsqueeze(-1) & a_drib & (dv > 150.0)
+            air_touches += int(a_touch[:, 0].sum().item())
+            # Save: ball deep in own box heading into net, suddenly deflected forward
+            save_hit = (
+                valid.unsqueeze(-1)
+                & (ball_pos[..., 1] < -1800.0)
+                & (prev_ball_vel[..., 1] < -350.0)
+                & (ball_vel[..., 1] > 80.0)
+                & (dist < 380.0)
+            )
+            saves += int(save_hit[:, 0].sum().item())
+
+        prev_ball_vel = ball_vel.clone()
+
+        with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
+            if opponent is None:
+                act, _, _ = model.act_and_value(_seat_obs(obs), deterministic=False)
+                act_2d = act.reshape(n, 2).contiguous()
+            else:
+                blue_obs = {"q": obs["q"][:, 0], "kv": obs["kv"][:, 0]}
+                orange_obs = {"q": obs["q"][:, 1], "kv": obs["kv"][:, 1]}
+                act_b, _, _ = model.act_and_value(blue_obs, deterministic=False)
+                act_o, _, _ = opponent.act_and_value(orange_obs, deterministic=False)
+                act_2d = torch.stack((act_b, act_o), dim=1).contiguous()
+
+        out = eval_env.step(act_2d)
+        prev_done = out.done.bool().clone()
+        term = out.terminated.bool()
+        if term.any():
+            diff = out.rewards[term, 0] - out.rewards[term, 1]
+            blue_goals += int((diff > 1.0).sum().item())
+            orange_goals += int((diff < -1.0).sum().item())
+
+    sim_minutes = max((n * steps * dt_step) / 60.0, 1e-6)
+    total_goals = blue_goals + orange_goals
+    return {
+        "goals_per_min": total_goals / sim_minutes,
+        "blue_goals": float(blue_goals),
+        "orange_goals": float(orange_goals),
+        "win_rate_vs_prev": (blue_goals / total_goals) if total_goals > 0 else 0.5,
+        "ground_dribble_pct": 100.0 * ground_dribble_hits / max(total_seat_steps, 1),
+        "air_dribble_pct": 100.0 * air_dribble_hits / max(total_seat_steps, 1),
+        "air_touches_per_min": air_touches / sim_minutes,
+        "saves_per_min": saves / sim_minutes,
+        "goal_side_pct": 100.0 * goal_side_hits / max(own_half_steps, 1),
+    }
+
+
+def _atomic_save(payload: dict[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
+def _save_checkpoint(
+    ckpt_dir: Path,
+    model: StrikerNet,
+    optimizer: torch.optim.Optimizer,
+    *,
+    update: int,
+    total_agent_steps: int,
+    ticks: int,
+    eval_metrics: dict[str, float],
+    is_best: bool,
+    keep_snapshot: bool,
+) -> None:
+    raw_model = getattr(model, "_orig_mod", model)
+    payload = {
+        "format_version": 1,
+        "obs_profile": "nexto",
+        "ticks": int(ticks),
+        "arch_config": raw_model.arch_config(),
+        "action_table": build_action_table_90().tolist(),
+        "model_state_dict": raw_model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "update": int(update),
+        "total_agent_steps": int(total_agent_steps),
+        "eval_metrics": dict(eval_metrics),
+    }
+    _atomic_save(payload, ckpt_dir / "latest.pt")
+    if is_best:
+        _atomic_save(payload, ckpt_dir / "best.pt")
+    if keep_snapshot:
+        _atomic_save(payload, ckpt_dir / f"update_{update:06d}.pt")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Train Diamond 3 1v1 StrikerNet bot.")
+    p.add_argument("--soccar", default="collision_meshes/soccar")
+    p.add_argument("--count", type=int, default=8192, help="Parallel training arenas N")
+    p.add_argument("--eval-count", type=int, default=256, help="Parallel eval arenas")
+    p.add_argument("--rollout-steps", type=int, default=32)
+    p.add_argument("--updates", type=int, default=600)
+    p.add_argument("--epochs", type=int, default=3)
+    p.add_argument("--minibatch-size", type=int, default=32768)
+    p.add_argument("--lr", type=float, default=3.0e-4)
+    p.add_argument("--gamma", type=float, default=0.995)
+    p.add_argument("--lam", type=float, default=0.95)
+    p.add_argument("--clip-eps", type=float, default=0.2)
+    p.add_argument("--vf-coef", type=float, default=0.5)
+    p.add_argument("--ent-coef", type=float, default=0.01)
+    p.add_argument("--grad-clip", type=float, default=0.5)
+    p.add_argument("--ticks", type=int, default=8)
+    p.add_argument("--d-model", type=int, default=384)
+    p.add_argument("--d-pad", type=int, default=128)
+    p.add_argument("--n-heads", type=int, default=4)
+    p.add_argument("--n-blocks", type=int, default=2)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--device-index", type=int, default=0)
+    p.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--compile", action="store_true", default=False)
+    p.add_argument("--checkpoint-dir", default="checkpoints/d3_1v1")
+    p.add_argument("--resume", default=None, help="Path to .pt checkpoint to resume from (or 'auto')")
+    p.add_argument("--eval-interval", type=int, default=25)
+    p.add_argument("--save-interval", type=int, default=25)
+    p.add_argument("--log-interval", type=int, default=5)
+    p.add_argument("--max-minutes", type=float, default=0.0, help="Graceful stop after N minutes (0=off)")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    if not torch.cuda.is_available():
+        raise SystemExit("tools/train_d3_1v1.py requires a CUDA GPU.")
+
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
+    device = torch.device(f"cuda:{args.device_index}")
+
+    amp_dtype: torch.dtype | None = None
+    if args.bf16 and torch.cuda.is_bf16_supported():
+        amp_dtype = torch.bfloat16
+
+    ckpt_dir = Path(args.checkpoint_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = ckpt_dir / "metrics.jsonl"
+
+    profile = build_d3_profile(
+        soccar_dir=args.soccar,
+        count=args.count,
+        rollout_steps=args.rollout_steps,
+        updates=args.updates,
+        epochs=args.epochs,
+        minibatch_size=args.minibatch_size,
+        lr=args.lr,
+        gamma=args.gamma,
+        lam=args.lam,
+        clip_eps=args.clip_eps,
+        vf_coef=args.vf_coef,
+        ent_coef=args.ent_coef,
+        grad_clip=args.grad_clip,
+        ticks=args.ticks,
+        seed=args.seed,
+        device_index=args.device_index,
+        d_model=args.d_model,
+        d_pad=args.d_pad,
+        n_heads=args.n_heads,
+        n_blocks=args.n_blocks,
+        checkpoint_dir=str(ckpt_dir),
+    )
+    profile.save(ckpt_dir / "profile.json")
+
+    env = RLTrainEnv.from_profile(profile)
+    eval_profile = build_d3_profile(
+        soccar_dir=args.soccar,
+        count=args.eval_count,
+        ticks=args.ticks,
+        seed=args.seed + 7777,
+        device_index=args.device_index,
+        d_model=args.d_model,
+        d_pad=args.d_pad,
+        n_heads=args.n_heads,
+        n_blocks=args.n_blocks,
+    )
+    eval_env = RLTrainEnv.from_profile(eval_profile)
+    # Match-focused eval mix (kickoff + aerial + backboard + slow_ball + corner + roof_ball)
+    eval_env.set_reset_weights(weights=[0.40, 0.18, 0.15, 0.10, 0.07, 0.10])
+
+    model = StrikerNet(
+        action_dim=ACTION_DIM_90,
+        d_model=args.d_model,
+        d_pad=args.d_pad,
+        n_heads=args.n_heads,
+        n_blocks=args.n_blocks,
+    ).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, eps=1e-5, weight_decay=1e-4)
+
+    start_update = 1
+    total_agent_steps = 0
+    best_score = -1e9
+    prev_snapshot: StrikerNet | None = None
+
+    resume_path: Path | None = None
+    if args.resume == "auto" and (ckpt_dir / "latest.pt").exists():
+        resume_path = ckpt_dir / "latest.pt"
+    elif args.resume and args.resume != "auto":
+        resume_path = Path(args.resume)
+
+    if resume_path is not None and resume_path.exists():
+        ckpt = torch.load(resume_path, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state_dict"])
+        if "optimizer_state_dict" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        start_update = int(ckpt.get("update", 0)) + 1
+        total_agent_steps = int(ckpt.get("total_agent_steps", 0))
+        prev_snapshot = copy.deepcopy(model).eval()
+        print(f"[resume] loaded {resume_path} at update={start_update - 1}, steps={total_agent_steps:,}")
+
+    train_model: Any = torch.compile(model) if args.compile else model
+    schedule = build_d3_schedule(args.updates)
+    buf = RolloutStorage(args.rollout_steps, env.count, device)
+
+    n_params = sum(p.numel() for p in model.parameters())
+    print(
+        f"[init] StrikerNet params={n_params:,} N={env.count} T={args.rollout_steps} "
+        f"batch={env.count * args.rollout_steps * 2:,} epochs={args.epochs} "
+        f"mb={args.minibatch_size} amp={amp_dtype} compile={args.compile}"
+    )
+
+    run_start = time.perf_counter()
+    last_eval: dict[str, float] = {}
+
+    for update in range(start_update, args.updates + 1):
+        # Apply live curriculum stage transitions (zero env rebuilds).
+        stage_res = schedule.apply(env, update)
+        if stage_res.get("changed"):
+            hp = stage_res.get("hyperparams") or {}
+            if "lr" in hp:
+                _set_optimizer_lr(optimizer, hp["lr"])
+            stage_names = [s.get("name", f"u{s['at_update']}") for s in stage_res["applied"]]
+            print(
+                f"[curriculum] update={update} stage={','.join(stage_names)} "
+                f"hp={hp}"
+            )
+
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        collect_rollout_fast(env, train_model, buf, amp_dtype)
+        torch.cuda.synchronize()
+        t_roll = time.perf_counter()
+
+        pg, vf, ent, kl = ppo_update_fast(
+            train_model,
+            optimizer,
+            buf,
+            epochs=args.epochs,
+            minibatch_size=args.minibatch_size,
+            gamma=args.gamma,
+            lam=args.lam,
+            clip_eps=args.clip_eps,
+            vf_coef=args.vf_coef,
+            ent_coef=args.ent_coef,
+            grad_clip=args.grad_clip,
+            amp_dtype=amp_dtype,
+        )
+        stats = env.pop_stats()
+        torch.cuda.synchronize()
+        t1 = time.perf_counter()
+
+        batch_steps = args.rollout_steps * env.count * 2
+        total_agent_steps += batch_steps
+        roll_sps = batch_steps / max(t_roll - t0, 1e-9)
+        total_sps = batch_steps / max(t1 - t0, 1e-9)
+        rew_mean = buf.rewards.mean().item()
+        live_frac = loss_mask(buf.terminated, buf.truncated).mean().item()
+
+        if update % args.log_interval == 0 or update == start_update or update == args.updates:
+            elapsed_min = (t1 - run_start) / 60.0
+            print(
+                f"[upd {update:4d}/{args.updates}] steps={total_agent_steps/1e6:7.2f}M "
+                f"roll={roll_sps/1e6:.2f}M/s e2e={total_sps/1e6:.2f}M/s "
+                f"rew={rew_mean:+.4f} pg={pg:+.4f} vf={vf:.4f} ent={ent:.3f} kl={kl:.4f} "
+                f"live={live_frac:.3f} goals={stats.get('terminated', 0)} t={elapsed_min:.1f}m"
+            )
+
+        do_eval = (update % args.eval_interval == 0) or (update == args.updates)
+        do_save = (update % args.save_interval == 0) or (update == args.updates)
+
+        if do_eval:
+            raw_m = getattr(train_model, "_orig_mod", train_model)
+            last_eval = evaluate_policy(
+                eval_env, raw_m, prev_snapshot, steps=120, amp_dtype=amp_dtype
+            )
+            # Composite D3 quality score for best.pt selection
+            score = (
+                2.0 * last_eval["win_rate_vs_prev"]
+                + 0.3 * last_eval["goals_per_min"]
+                + 0.2 * last_eval["ground_dribble_pct"]
+                + 0.3 * last_eval["air_dribble_pct"]
+                + 0.5 * last_eval["saves_per_min"]
+                + 0.02 * last_eval["goal_side_pct"]
+            )
+            is_best = score > best_score
+            if is_best:
+                best_score = score
+            print(
+                f"  [eval upd={update}] goals/m={last_eval['goals_per_min']:.2f} "
+                f"win_vs_prev={100*last_eval['win_rate_vs_prev']:.1f}% "
+                f"g_drib={last_eval['ground_dribble_pct']:.2f}% "
+                f"a_drib={last_eval['air_dribble_pct']:.2f}% "
+                f"a_touch/m={last_eval['air_touches_per_min']:.2f} "
+                f"saves/m={last_eval['saves_per_min']:.2f} "
+                f"goal_side={last_eval['goal_side_pct']:.1f}% "
+                f"{'(NEW BEST)' if is_best else ''}"
+            )
+            with open(metrics_path, "a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "update": update,
+                            "total_agent_steps": total_agent_steps,
+                            "roll_sps": roll_sps,
+                            "e2e_sps": total_sps,
+                            "rew_mean": rew_mean,
+                            "pg": pg,
+                            "vf": vf,
+                            "ent": ent,
+                            "kl": kl,
+                            "eval": last_eval,
+                        }
+                    )
+                    + "\n"
+                )
+            if do_save:
+                _save_checkpoint(
+                    ckpt_dir,
+                    raw_m,
+                    optimizer,
+                    update=update,
+                    total_agent_steps=total_agent_steps,
+                    ticks=args.ticks,
+                    eval_metrics=last_eval,
+                    is_best=is_best,
+                    keep_snapshot=(update % max(args.save_interval * 4, 100) == 0),
+                )
+            prev_snapshot = copy.deepcopy(raw_m).eval()
+        elif do_save:
+            raw_m = getattr(train_model, "_orig_mod", train_model)
+            _save_checkpoint(
+                ckpt_dir,
+                raw_m,
+                optimizer,
+                update=update,
+                total_agent_steps=total_agent_steps,
+                ticks=args.ticks,
+                eval_metrics=last_eval,
+                is_best=False,
+                keep_snapshot=False,
+            )
+
+        if args.max_minutes > 0.0 and (time.perf_counter() - run_start) / 60.0 >= args.max_minutes:
+            raw_m = getattr(train_model, "_orig_mod", train_model)
+            last_eval = evaluate_policy(
+                eval_env, raw_m, prev_snapshot, steps=120, amp_dtype=amp_dtype
+            )
+            _save_checkpoint(
+                ckpt_dir,
+                raw_m,
+                optimizer,
+                update=update,
+                total_agent_steps=total_agent_steps,
+                ticks=args.ticks,
+                eval_metrics=last_eval,
+                is_best=True,
+                keep_snapshot=True,
+            )
+            print(f"[stop] reached --max-minutes={args.max_minutes:.1f}; saved latest.pt & best.pt")
+            break
+
+
+if __name__ == "__main__":
+    main()
