@@ -58,17 +58,24 @@ weight = 0.0
 reward = "ball_velocity_to_goal"
 weight = 0.0
 
+# touch_strength, shot and save pay one car for something the other car can set up:
+# in self-play one car tapped the ball on target (shot) and the other knocked it off
+# (save), back and forth in front of each goal, both getting paid. Zero-sum makes a
+# cooperative loop worth nothing: the shooter's gain is the defender's loss.
 [[term]]
 reward = "touch_strength"
 weight = 0.0
+wrap = [{ op = "zero_sum" }]
 
 [[term]]
 reward = "shot"
 weight = 0.0
+wrap = [{ op = "zero_sum" }]
 
 [[term]]
 reward = "save"
 weight = 0.0
+wrap = [{ op = "zero_sum" }]
 
 [[term]]
 reward = "boost_pickup_weighted"
@@ -76,6 +83,10 @@ weight = 0.0
 
 [[term]]
 reward = "save_boost"
+weight = 0.0
+
+[[term]]
+reward = "low_boost"               # 0 at >= 30 boost, 1 when empty; weighted negative
 weight = 0.0
 
 [[term]]
@@ -159,3 +170,8 @@ dribble_attack = 0.03
 flip_reset = 3.0
 speed_toward_ball = 0.01
 in_air = 0.0
+# Boost: grab more and keep the tank topped up, but don't pay for hoarding it.
+# Empty tank for 5 s costs ~0.75; a big pad from empty pays 2.0; a goal pays 25.
+boost_pickup_weighted = 2.0
+save_boost = 0.0
+low_boost = -0.01

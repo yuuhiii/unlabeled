@@ -216,6 +216,12 @@ def boost_amount(ctx: RewardContext) -> torch.Tensor:
     return (ctx.cur.car.boost / 100.0).clamp(0, 1)
 
 
+@reward("low_boost")
+def low_boost(ctx: RewardContext, threshold: float = 30.0) -> torch.Tensor:
+    """How far below ``threshold`` boost the car is: 0 at or above it, 1 when empty (use a negative weight)."""
+    return ((threshold - ctx.cur.car.boost) / threshold).clamp(0, 1)
+
+
 @reward("flipping")
 def flipping(ctx: RewardContext) -> torch.Tensor:
     return ctx.cur.car.is_flipping

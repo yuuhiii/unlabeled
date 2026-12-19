@@ -145,6 +145,34 @@ class StackTest(unittest.TestCase):
         r = s(ctx(blank(8), blank(8) + torch.randn(8, 2, STATE_DIM)))
         self.assertTrue(bool(torch.isfinite(r).all()))
 
+    def test_shot_save_and_hit_terms_cannot_be_farmed_together(self):
+        s = RewardStack.from_toml(ROOT / "configs" / "rewards_d3.toml")
+        s.set_stage("score")
+        s.set_stage("outplay")
+        torch.manual_seed(0)
+        prev, cur = blank(64), blank(64)
+        cur[..., 0:3] = torch.randn(64, 2, 3) * 30           # ball beside both cars ...
+        cur[..., 3:6] = torch.randn(64, 2, 3) * 2000         # ... moving any which way
+        prev[..., 3:6] = torch.randn(64, 2, 3) * 2000
+        cur[..., EVENT_OFFSET + 1] = 0.0                     # ... and both cars touch it
+        c = RewardContext(prev, cur, torch.zeros(64), torch.zeros(64, dtype=torch.bool))
+        self.assertGreater(float(REWARDS["touch_strength"](c).abs().sum()), 0.0)
+        s(c)
+        parts = s.pop_breakdown()
+        for name in ("touch_strength", "shot", "save"):
+            self.assertAlmostEqual(parts[name], 0.0, places=5, msg=name)
+
+    def test_low_boost_ramps_below_thirty_and_outplay_penalizes_it(self):
+        cur = blank(4)
+        cur[:, 0, SELF_OFFSET + 15] = torch.tensor([0.0, 15.0, 30.0, 80.0])
+        c = RewardContext(blank(4), cur, torch.zeros(4), torch.zeros(4, dtype=torch.bool))
+        torch.testing.assert_close(REWARDS["low_boost"](c)[:, 0], torch.tensor([1.0, 0.5, 0.0, 0.0]))
+        s = RewardStack.from_toml(ROOT / "configs" / "rewards_d3.toml")
+        s.set_stage("score")
+        s.set_stage("outplay")
+        self.assertLess(float(s.weights[s.labels.index("low_boost")]), 0.0)
+        self.assertEqual(float(s.weights[s.labels.index("save_boost")]), 0.0)
+
     def test_kickoff_outcome_is_zero_sum(self):
         prev, cur = blank(4), blank(4)
         cur[..., 3:6] = torch.randn(4, 1, 3) * 1000          # same world ball velocity ...
