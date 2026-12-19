@@ -32,7 +32,8 @@ REWARD_TERM_NAMES = (
     "dribble_proximity",
     "goal_side_defense",
     "boost_pickup",
-    "boost_burn",
+    "velocity_to_ball",
+    "speed",
     "slow_ball_whiff",
 )
 
@@ -47,28 +48,28 @@ RESET_SCENARIO_NAMES = (
 
 
 def build_d3_reward_spec() -> RewardSpec:
-    """Return the 9-term GPU-native reward spec for Diamond 3 1v1 play."""
+    """Return the 10-term GPU-native reward spec for Diamond 3 1v1 play."""
     return RewardSpec(
         terms=[
             # 0: Zero-sum goals (+W scoring, -W conceding)
             RewardTerm(
                 kind="goal_event",
                 target="zero_sum",
-                weight=12.0,
+                weight=10.0,
                 params=[0.0] * 8,
             ),
             # 1: Ball velocity toward opponent goal (also rewards saves/clears!)
             RewardTerm(
                 kind="ball_velocity_to_goal",
                 target="both",
-                weight=0.10,
+                weight=0.25,
                 params=[2300.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             ),
             # 2: Soft base touches + strong height/direction-scaled aerial & air-dribble touches
             RewardTerm(
                 kind="touch_event",
                 target="both",
-                weight=2.8,
+                weight=1.0,
                 params=[220.0, 1400.0, 1.4, 0.4, 0.5, 2300.0, 0.12, 0.0],
                 modifier_mask=["aerial", "direction"],
             ),
@@ -76,7 +77,7 @@ def build_d3_reward_spec() -> RewardSpec:
             RewardTerm(
                 kind="touch_event",
                 target="both",
-                weight=1.6,
+                weight=0.4,
                 params=[250.0, 1400.0, 1.2, 0.5, -3200.0, 200.0, 0.0, 0.0],
                 modifier_mask=["aerial", "backboard"],
             ),
@@ -84,14 +85,14 @@ def build_d3_reward_spec() -> RewardSpec:
             RewardTerm(
                 kind="distance_condition",
                 target="both",
-                weight=0.035,
+                weight=0.04,
                 params=[240.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             ),
             # 5: Own-half goal-side positioning (shadow defense & back-post rotation)
             RewardTerm(
                 kind="zone_position",
                 target="both",
-                weight=0.018,
+                weight=0.02,
                 params=[400.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 modifier_mask=["own_half", "goal_side"],
             ),
@@ -99,18 +100,24 @@ def build_d3_reward_spec() -> RewardSpec:
             RewardTerm(
                 kind="boost_pickup",
                 target="both",
-                weight=0.18,
+                weight=0.10,
                 params=[100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             ),
-            # 7: Penalize burning boost far from the ball
+            # 7: Close on the ball fast (signed: drifting away costs reward) -> boost & pressure, nyaa
             RewardTerm(
-                kind="boost_burn_penalty",
+                kind="player_to_ball",
                 target="both",
-                weight=-0.015,
-                params=[2200.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                modifier_mask=["boost_burn"],
+                weight=0.04,
+                params=[0.0, 2300.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             ),
-            # 8: Penalize panic flips past slow controllable balls
+            # 8: Small raw-speed bonus so supersonic rotations beat slow crawling :3
+            RewardTerm(
+                kind="player_to_ball",
+                target="both",
+                weight=0.01,
+                params=[1.0, 2300.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ),
+            # 9: Penalize panic flips past slow controllable balls
             RewardTerm(
                 kind="slow_ball_whiff",
                 target="both",
@@ -130,42 +137,42 @@ def build_d3_reset_spec() -> ResetSpec:
             ResetScenario(
                 name="kickoff",
                 kind="kickoff",
-                weight=0.15,
+                weight=0.40,
                 params=[0.0] * 16,
             ),
             # 1: 55% off-wall air-dribble setups + 45% mid-air aerial popups
             ResetScenario(
                 name="aerial_wall_and_lift",
                 kind="aerial",
-                weight=0.25,
+                weight=0.10,
                 params=[0.55, 3750.0] + [0.0] * 14,
             ),
             # 2: Backboard attack vs defender in goal (saves, reads, double-taps)
             ResetScenario(
                 name="backboard_save_attack",
                 kind="backboard",
-                weight=0.18,
+                weight=0.10,
                 params=[3600.0] + [0.0] * 15,
             ),
             # 3: Slow rolling ball in front of car (ground catches, carries, flicks)
             ResetScenario(
                 name="slow_ball_dribble",
                 kind="slow_ball",
-                weight=0.16,
+                weight=0.15,
                 params=[320.0] + [0.0] * 15,
             ),
             # 4: Awkward corner defense / clears
             ResetScenario(
                 name="awkward_corner_defense",
                 kind="corner",
-                weight=0.08,
+                weight=0.10,
                 params=[0.5, 0.5] + [0.0] * 14,
             ),
             # 5: Ball directly on car roof (instant ground dribble carry & flicks)
             ResetScenario(
                 name="roof_ball_carry",
                 kind="roof_ball",
-                weight=0.18,
+                weight=0.15,
                 params=[0.0] * 16,
             ),
         ]
@@ -176,26 +183,28 @@ def build_d3_schedule(total_updates: int) -> ProfileSchedule:
     """Build the 3-stage live curriculum (mechanics -> dribble/defense -> D3 match)."""
     u1 = max(1, int(round(total_updates * 0.30)))
     u2 = max(u1 + 1, int(round(total_updates * 0.65)))
+    # Weights follow REWARD_TERM_NAMES: goal, ball->goal vel, aerial touch, backboard,
+    # dribble proximity, goal-side, boost pickup, velocity->ball, speed, whiff.
     stages: list[dict[str, Any]] = [
         {
             "at_update": 0,
             "name": "stage0_mechanics_foundation",
-            "reward_weights": [12.0, 0.10, 2.8, 1.6, 0.035, 0.018, 0.18, -0.015, -0.30],
-            "reset": {"weights": [0.15, 0.25, 0.18, 0.16, 0.08, 0.18]},
+            "reward_weights": [10.0, 0.25, 1.0, 0.4, 0.04, 0.02, 0.10, 0.04, 0.010, -0.30],
+            "reset": {"weights": [0.40, 0.10, 0.10, 0.15, 0.10, 0.15]},
             "lr": 3.0e-4,
         },
         {
             "at_update": u1,
             "name": "stage1_dribble_and_defense",
-            "reward_weights": [18.0, 0.08, 2.2, 1.4, 0.025, 0.020, 0.15, -0.015, -0.35],
-            "reset": {"weights": [0.30, 0.20, 0.18, 0.12, 0.10, 0.10]},
+            "reward_weights": [15.0, 0.25, 0.8, 0.3, 0.03, 0.03, 0.08, 0.03, 0.008, -0.35],
+            "reset": {"weights": [0.50, 0.08, 0.10, 0.12, 0.10, 0.10]},
             "lr": 2.2e-4,
         },
         {
             "at_update": u2,
             "name": "stage2_diamond3_1v1_match",
-            "reward_weights": [25.0, 0.05, 1.4, 1.0, 0.015, 0.015, 0.12, -0.012, -0.40],
-            "reset": {"weights": [0.50, 0.14, 0.14, 0.08, 0.08, 0.06]},
+            "reward_weights": [20.0, 0.20, 0.5, 0.2, 0.02, 0.03, 0.06, 0.02, 0.005, -0.40],
+            "reset": {"weights": [0.65, 0.06, 0.08, 0.07, 0.08, 0.06]},
             "lr": 1.5e-4,
         },
     ]
@@ -205,7 +214,7 @@ def build_d3_schedule(total_updates: int) -> ProfileSchedule:
 def build_d3_profile(
     *,
     soccar_dir: str = "collision_meshes/soccar",
-    count: int = 8192,
+    count: int = 32768,
     rollout_steps: int = 32,
     updates: int = 600,
     epochs: int = 2,
@@ -222,9 +231,9 @@ def build_d3_profile(
     max_steps_since_touch: int = 225,
     seed: int = 42,
     device_index: int = 0,
-    d_model: int = 384,
-    d_pad: int = 128,
-    n_blocks: int = 2,
+    d_model: int = 256,
+    d_pad: int = 96,
+    n_blocks: int = 1,
     checkpoint_dir: str | None = None,
 ) -> TrainingProfile:
     """Build a validated, serializable :class:`TrainingProfile` for D3 1v1."""
