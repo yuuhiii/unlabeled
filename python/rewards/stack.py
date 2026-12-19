@@ -137,6 +137,12 @@ class RewardStack:
         self.weights = torch.tensor([t.weight for t in self.terms], dtype=torch.float32, device=device)
         self._acc = torch.zeros(len(self.terms), dtype=torch.float32, device=device)
         self._acc_steps = 0
+        self._step_fn = self._step_eager
+
+    def compile(self) -> "RewardStack":
+        """Fuse every term into one graph (hundreds of tiny kernels -> a few), nyaa~"""
+        self._step_fn = torch.compile(self._step_eager, dynamic=False)
+        return self
 
     @classmethod
     def from_toml(cls, path: str | Path, device: torch.device | str = "cpu") -> "RewardStack":
@@ -158,6 +164,24 @@ class RewardStack:
         if not self.terms:
             return ctx.zeros().unsqueeze(0)[:0]
         return torch.stack([t.value(ctx) for t in self.terms])
+
+    def _step_eager(
+        self, prev: torch.Tensor, cur: torch.Tensor, terminated: torch.Tensor,
+        truncated: torch.Tensor, weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        weighted = self.raw_values(RewardContext(prev, cur, terminated, truncated)) * weights.view(-1, 1, 1)
+        return weighted.sum(dim=0), weighted.mean(dim=(1, 2))
+
+    def step(
+        self, prev: torch.Tensor, cur: torch.Tensor, terminated: torch.Tensor, truncated: torch.Tensor,
+    ) -> torch.Tensor:
+        """Total reward ``[N, 2]`` from raw state tensors (the compiled hot path)."""
+        if not self.terms:
+            return torch.zeros(cur.shape[:2], device=cur.device)
+        total, means = self._step_fn(prev, cur, terminated, truncated, self.weights)
+        self._acc += means
+        self._acc_steps += 1
+        return total
 
     def __call__(self, ctx: RewardContext) -> torch.Tensor:
         if not self.terms:

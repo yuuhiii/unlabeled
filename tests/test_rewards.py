@@ -126,6 +126,14 @@ class StackTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._stack([{"reward": "constant"}, {"reward": "constant"}])
 
+    def test_step_matches_call(self):
+        s = RewardStack.from_toml(ROOT / "configs" / "rewards_d3.toml")
+        prev, cur = blank(6), blank(6) + torch.randn(6, 2, STATE_DIM) * 50
+        term, trunc = torch.tensor([1, 0, 0, 1, 0, 0]), torch.zeros(6, dtype=torch.bool)
+        a = s(RewardContext(prev, cur, term, trunc))
+        b = s.step(prev, cur, term, trunc)
+        torch.testing.assert_close(a, b)
+
     def test_shipped_config_loads(self):
         s = RewardStack.from_toml(ROOT / "configs" / "rewards_d3.toml")
         self.assertFalse(s.device_rewards)

@@ -41,7 +41,7 @@ from python.rl_arch import (
     build_action_table_90,
 )
 from python.rl_trainer import RLTrainEnv, compute_gae, loss_mask, team_reward
-from python.rewards import STATE_OUTPUT, RewardContext, RewardStack
+from python.rewards import STATE_OUTPUT, RewardStack
 
 
 def _set_optimizer_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
@@ -123,7 +123,7 @@ class PyRewards:
         done = out.done.bool().view(-1, 1, 1)
         nxt = out.obs[STATE_OUTPUT].float()
         cur = torch.where(done, env.terminal_obs[STATE_OUTPUT].float(), nxt)
-        r = self.stack(RewardContext(self.prev, cur, out.terminated, out.truncated))
+        r = self.stack.step(self.prev, cur, out.terminated, out.truncated)
         self.prev.copy_(nxt)
         return r
 
@@ -579,6 +579,8 @@ def main(argv: list[str] | None = None) -> None:
     reward_terms: dict[str, float] = {}
     if args.rewards:
         stack = RewardStack.from_toml(args.rewards, device)
+        if args.compile:
+            stack.compile()
         py_rewards = PyRewards(stack, env)
         print(f"[rewards] {len(stack.terms)} python terms from {args.rewards} "
               f"device_rewards={stack.device_rewards}")
