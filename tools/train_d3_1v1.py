@@ -14,6 +14,8 @@ Built on ``RLTrainEnv.from_profile`` + ``StrikerNet`` + ``ProfileSchedule``:
 from __future__ import annotations
 
 import argparse
+import random
+import tomllib
 import copy
 import functools
 import json
@@ -46,6 +48,7 @@ from python.rl_arch import (
 )
 from python.rl_trainer import RLTrainEnv, compute_gae, loss_mask, team_reward
 from python.nexto_opponent import NextoOpponent
+from python.train_tools import OpponentPool, ReturnNormalizer, StageController
 from python.rewards import STATE_OUTPUT, RewardStack
 
 
@@ -125,6 +128,19 @@ class CompiledPolicy:
 
     def parameters(self):
         return self._orig_mod.parameters()
+
+
+class SnapshotActor:
+    """``act(q, kv)`` for a frozen past StrikerNet driving opponent seats."""
+
+    def __init__(self, model: StrikerNet, amp_dtype: torch.dtype | None) -> None:
+        self.model = model
+        self.amp_dtype = amp_dtype
+
+    @torch.no_grad()
+    def act(self, q: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
+        with torch.autocast("cuda", enabled=self.amp_dtype is not None, dtype=self.amp_dtype or torch.float32):
+            return self.model.act_and_value({"q": q.float(), "kv": kv.float()})[0]
 
 
 class PyRewards:
@@ -232,8 +248,7 @@ def collect_rollout_fast(
     buf: RolloutStorage,
     amp_dtype: torch.dtype | None,
     py_rewards: PyRewards | None = None,
-    nexto: NextoOpponent | None = None,
-    n_nexto: int = 0,
+    opponents: list[tuple[int, int, Any]] | None = None,
     reward_scale: float = 1.0,
 ) -> None:
     """Collect rollout in a single actor-critic pass per step (zero host syncs)."""
@@ -253,8 +268,8 @@ def collect_rollout_fast(
             actions, logp, values = model.act_and_value(_packed_seat_obs(buf.q[t], buf.kvp[t]))
 
         act_2d = actions.reshape(n, 2).contiguous()
-        if nexto is not None and n_nexto > 0:
-            act_2d[:n_nexto, 1] = nexto.act(cur_obs["q"][:n_nexto, 1], cur_obs["kv"][:n_nexto, 1])
+        for lo, hi, opp in opponents or ():
+            act_2d[lo:hi, 1] = opp.act(cur_obs["q"][lo:hi, 1], cur_obs["kv"][lo:hi, 1])
         buf.actions[t].copy_(act_2d)
         buf.logp[t].copy_(logp.reshape(n, 2))
         buf.values[t].copy_(values.reshape(n, 2))
@@ -389,6 +404,7 @@ def evaluate_policy(
     air_dribble_hits = 0
     air_touches = 0
     saves = 0
+    touches = 0
     own_half_steps = 0
     goal_side_hits = 0
     total_seat_steps = 0
@@ -422,6 +438,8 @@ def evaluate_policy(
             # Air touch: sudden ball impulse while car is airborne and near high ball
             a_touch = valid.unsqueeze(-1) & a_drib & (dv > 150.0)
             air_touches += int(a_touch[:, 0].sum().item())
+            touch_hit = valid & (dist[:, 0] < 300.0) & (dv[:, 0] > 150.0)
+            touches += int(touch_hit.sum().item())
             # Save: ball deep in own box heading into net, suddenly deflected forward
             save_hit = (
                 valid.unsqueeze(-1)
@@ -463,6 +481,7 @@ def evaluate_policy(
         "ground_dribble_pct": 100.0 * ground_dribble_hits / max(total_seat_steps, 1),
         "air_dribble_pct": 100.0 * air_dribble_hits / max(total_seat_steps, 1),
         "air_touches_per_min": air_touches / sim_minutes,
+        "touches_per_min": touches / sim_minutes,
         "saves_per_min": saves / sim_minutes,
         "goal_side_pct": 100.0 * goal_side_hits / max(own_half_steps, 1),
     }
@@ -486,6 +505,7 @@ def _save_checkpoint(
     eval_metrics: dict[str, float],
     is_best: bool,
     keep_snapshot: bool,
+    extra: dict[str, Any] | None = None,
 ) -> None:
     raw_model = getattr(model, "_orig_mod", model)
     payload = {
@@ -499,6 +519,7 @@ def _save_checkpoint(
         "update": int(update),
         "total_agent_steps": int(total_agent_steps),
         "eval_metrics": dict(eval_metrics),
+        **(extra or {}),
     }
     _atomic_save(payload, ckpt_dir / "latest.pt")
     if is_best:
@@ -526,7 +547,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ticks", type=int, default=8)
     p.add_argument("--d-model", type=int, default=256)
     p.add_argument("--d-pad", type=int, default=96)
-    p.add_argument("--n-blocks", type=int, default=1)
+    p.add_argument("--n-blocks", type=int, default=2)
+    p.add_argument("--critic-d-model", type=int, default=384, help="Separate critic width (0 = shared encoder)")
+    p.add_argument("--critic-blocks", type=int, default=2)
+    p.add_argument("--return-norm", action=argparse.BooleanOptionalAction, default=True,
+                   help="Divide rewards by the running std of discounted returns")
+    p.add_argument("--pool-frac", type=float, default=0.2, help="Share of arenas vs a past snapshot")
+    p.add_argument("--pool-every", type=int, default=50, help="Add a snapshot to the pool every N updates")
+    p.add_argument("--pool-size", type=int, default=8)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device-index", type=int, default=0)
     p.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
@@ -543,7 +571,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--rewards", default=None,
                    help="TOML reward config for the Python reward stack (adds a state obs output)")
     p.add_argument("--nexto", default=None, help="Path to Nexto's nexto-model.pt to train/eval against")
-    p.add_argument("--nexto-frac", type=float, default=0.5, help="Share of arenas where Nexto drives orange")
+    p.add_argument("--nexto-frac", type=float, default=0.1, help="Share of arenas where Nexto drives orange")
     p.add_argument("--eval-steps", type=int, default=450, help="Decision steps per eval (450 = 30 s)")
     p.add_argument("--reward-scale", type=float, default=1.0, help="Multiply all rewards (keeps value targets sane)")
     p.add_argument("--max-minutes", type=float, default=0.0, help="Graceful stop after N minutes (0=off)")
@@ -614,6 +642,8 @@ def main(argv: list[str] | None = None) -> None:
         d_model=args.d_model,
         d_pad=args.d_pad,
         n_blocks=args.n_blocks,
+        critic_d_model=args.critic_d_model,
+        critic_blocks=args.critic_blocks,
     ).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=args.lr, eps=1e-5, weight_decay=1e-4, fused=device.type == "cuda"
@@ -624,6 +654,7 @@ def main(argv: list[str] | None = None) -> None:
     best_score = -1e9
     prev_snapshot: StrikerNet | None = None
 
+    resumed_extra: dict[str, Any] = {}
     resume_path: Path | None = None
     if args.resume == "auto" and (ckpt_dir / "latest.pt").exists():
         resume_path = ckpt_dir / "latest.pt"
@@ -638,6 +669,7 @@ def main(argv: list[str] | None = None) -> None:
         start_update = int(ckpt.get("update", 0)) + 1
         total_agent_steps = int(ckpt.get("total_agent_steps", 0))
         prev_snapshot = copy.deepcopy(model).eval()
+        resumed_extra = ckpt
         print(f"[resume] loaded {resume_path} at update={start_update - 1}, steps={total_agent_steps:,}")
 
     train_model: Any = CompiledPolicy(model, cudagraphs=args.cudagraphs) if args.compile else model
@@ -657,8 +689,41 @@ def main(argv: list[str] | None = None) -> None:
     if args.nexto:
         nexto = NextoOpponent(args.nexto, device)
         n_nexto = int(round(env.count * args.nexto_frac))
-        buf.exclude_orange(n_nexto)
-        print(f"[nexto] Nexto drives orange in {n_nexto}/{env.count} arenas; those seats are not trained")
+    n_pool = int(round(env.count * args.pool_frac))
+    buf.exclude_orange(n_nexto + n_pool)
+    print(f"[opponents] Nexto drives orange in {n_nexto}, past snapshots in {n_pool}, "
+          f"self-play in {env.count - n_nexto - n_pool} of {env.count} arenas")
+    pool = OpponentPool(capacity=args.pool_size)
+    if "pool" in resumed_extra:
+        pool.load_state_dict(resumed_extra["pool"], lambda: copy.deepcopy(model))
+    rng = random.Random(args.seed)
+    normalizer = ReturnNormalizer((env.count, 2), args.gamma, device) if args.return_norm else None
+    if normalizer is not None and "return_norm" in resumed_extra:
+        normalizer.load_state_dict(resumed_extra["return_norm"])
+
+    # Behaviour-gated reward stages + LR (from the rewards TOML); replaces the step-count schedule.
+    stage_cfg: dict[str, Any] = {}
+    if args.rewards:
+        with open(args.rewards, "rb") as fh:
+            stage_cfg = tomllib.load(fh)
+    stages = StageController.from_config(stage_cfg)
+    if "stage_ctl" in resumed_extra:
+        stages.load_state_dict(resumed_extra["stage_ctl"])
+    gated = bool(stages.gates)
+    if gated:
+        lr_now = float(stage_cfg.get("start_lr", args.lr))
+        for g in stages.gates[: stages.index]:
+            if py_rewards is not None:
+                py_rewards.stack.set_stage(g.stage)
+            lr_now = g.lr if g.lr is not None else lr_now
+        _set_optimizer_lr(optimizer, lr_now)
+        print(f"[stages] {len(stages.gates)} behaviour gates, at '{stages.stage_name}', lr={lr_now:g}")
+
+    def _extra() -> dict[str, Any]:
+        out: dict[str, Any] = {"pool": pool.state_dict(), "stage_ctl": stages.state_dict()}
+        if normalizer is not None:
+            out["return_norm"] = normalizer.state_dict()
+        return out
 
     n_params = sum(p.numel() for p in model.parameters())
     print(
@@ -673,7 +738,7 @@ def main(argv: list[str] | None = None) -> None:
     for update in range(start_update, args.updates + 1):
         # Apply live curriculum stage transitions (zero env rebuilds).
         stage_res = schedule.apply(env, update)
-        if stage_res.get("changed"):
+        if stage_res.get("changed") and not gated:
             hp = stage_res.get("hyperparams") or {}
             if "lr" in hp:
                 _set_optimizer_lr(optimizer, hp["lr"])
@@ -690,7 +755,17 @@ def main(argv: list[str] | None = None) -> None:
         t0 = time.perf_counter()
         if py_rewards is not None and not py_rewards.stack.device_rewards:
             env.set_reward_weights([0.0] * len(REWARD_TERM_NAMES))
-        collect_rollout_fast(env, train_model, buf, amp_dtype, py_rewards, nexto, n_nexto, args.reward_scale)
+        opponents: list[tuple[int, int, Any]] = []
+        if nexto is not None and n_nexto > 0:
+            opponents.append((0, n_nexto, nexto))
+        if n_pool > 0:
+            snap = pool.pick(rng)
+            opp_model = snap.model if snap is not None else (prev_snapshot or getattr(train_model, "_orig_mod", train_model))
+            opponents.append((n_nexto, n_nexto + n_pool, SnapshotActor(opp_model, amp_dtype)))
+        collect_rollout_fast(env, train_model, buf, amp_dtype, py_rewards, opponents, args.reward_scale)
+        raw_rew_mean = buf.rewards.mean().item()
+        if normalizer is not None:
+            normalizer.normalize_(buf.rewards, buf.terminated.bool() | buf.truncated.bool())
         torch.cuda.synchronize()
         t_roll = time.perf_counter()
 
@@ -716,7 +791,7 @@ def main(argv: list[str] | None = None) -> None:
         total_agent_steps += batch_steps
         roll_sps = batch_steps / max(t_roll - t0, 1e-9)
         total_sps = batch_steps / max(t1 - t0, 1e-9)
-        rew_mean = buf.rewards.mean().item()
+        rew_mean = raw_rew_mean
         live_frac = loss_mask(buf.terminated, buf.truncated).mean().item()
 
         if update % args.log_interval == 0 or update == start_update or update == args.updates:
@@ -726,6 +801,8 @@ def main(argv: list[str] | None = None) -> None:
                 f"roll={roll_sps/1e6:.2f}M/s e2e={total_sps/1e6:.2f}M/s "
                 f"rew={rew_mean:+.4f} pg={pg:+.4f} vf={vf:.4f} ent={ent:.3f} kl={kl:.4f} "
                 f"live={live_frac:.3f} goals={stats.get('terminated', 0)} t={elapsed_min:.1f}m"
+                + (f" ret_std={normalizer.std.item():.3f}" if normalizer is not None else "")
+                + f" stage={stages.stage_name} elo={pool.learner_elo:.0f}"
             )
             if py_rewards is not None:
                 reward_terms = py_rewards.stack.pop_breakdown()
@@ -740,13 +817,34 @@ def main(argv: list[str] | None = None) -> None:
             last_eval = evaluate_policy(
                 eval_env, raw_m, prev_snapshot, steps=args.eval_steps, amp_dtype=amp_dtype
             )
+            # Head-to-head games start from kickoffs only, so set-piece resets can't
+            # inflate the goal share.
+            eval_env.set_reset_weights(weights=[1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
             if nexto is not None:
                 ev_n = evaluate_policy(eval_env, raw_m, nexto, steps=args.eval_steps, amp_dtype=amp_dtype)
                 last_eval["win_rate_vs_nexto"] = ev_n["win_rate_vs_prev"]
                 last_eval["goals_for_vs_nexto"] = ev_n["blue_goals"]
                 last_eval["goals_against_vs_nexto"] = ev_n["orange_goals"]
+                pool.record(None, ev_n["win_rate_vs_prev"], int(ev_n["blue_goals"] + ev_n["orange_goals"]))
+            snap = pool.pick(rng)
+            if snap is not None:
+                ev_p = evaluate_policy(eval_env, raw_m, snap.model, steps=args.eval_steps, amp_dtype=amp_dtype)
+                last_eval["win_rate_vs_pool"] = ev_p["win_rate_vs_prev"]
+                pool.record(snap, ev_p["win_rate_vs_prev"], int(ev_p["blue_goals"] + ev_p["orange_goals"]))
+            eval_env.set_reset_weights(weights=[0.40, 0.18, 0.15, 0.10, 0.07, 0.10])
+            last_eval["elo"] = pool.learner_elo
+            opened = stages.observe(last_eval)
+            if opened is not None:
+                if py_rewards is not None:
+                    py_rewards.stack.set_stage(opened.stage)
+                if opened.lr is not None:
+                    _set_optimizer_lr(optimizer, opened.lr)
+                print(f"[stages] update={update} gate '{opened.metric}>={opened.threshold:g}' opened "
+                      f"-> stage '{opened.stage}' lr={opened.lr}")
+            if update % args.pool_every == 0:
+                pool.add(raw_m, update)
             # Composite D3 quality score for best.pt selection
-            score = (
+            score = pool.learner_elo if (nexto is not None or pool.snapshots) else (
                 6.0 * last_eval.get("win_rate_vs_nexto", 0.0)
                 + 2.0 * last_eval["win_rate_vs_prev"]
                 + 0.3 * last_eval["goals_per_min"]
@@ -765,6 +863,7 @@ def main(argv: list[str] | None = None) -> None:
                 f"a_drib={last_eval['air_dribble_pct']:.2f}% "
                 f"a_touch/m={last_eval['air_touches_per_min']:.2f} "
                 f"saves/m={last_eval['saves_per_min']:.2f} "
+                f"touch/m={last_eval['touches_per_min']:.1f} elo={pool.learner_elo:.0f} "
                 f"goal_side={last_eval['goal_side_pct']:.1f}% "
                 + (f"vs_nexto={100 * last_eval['win_rate_vs_nexto']:.0f}% "
                    f"({last_eval['goals_for_vs_nexto']:.0f}-{last_eval['goals_against_vs_nexto']:.0f}) "
@@ -801,6 +900,7 @@ def main(argv: list[str] | None = None) -> None:
                     eval_metrics=last_eval,
                     is_best=is_best,
                     keep_snapshot=(update % max(args.save_interval * 4, 100) == 0),
+                    extra=_extra(),
                 )
             prev_snapshot = copy.deepcopy(raw_m).eval()
         elif do_save:
@@ -815,6 +915,7 @@ def main(argv: list[str] | None = None) -> None:
                 eval_metrics=last_eval,
                 is_best=False,
                 keep_snapshot=False,
+                extra=_extra(),
             )
 
         if args.max_minutes > 0.0 and (time.perf_counter() - run_start) / 60.0 >= args.max_minutes:
@@ -830,10 +931,11 @@ def main(argv: list[str] | None = None) -> None:
                 total_agent_steps=total_agent_steps,
                 ticks=args.ticks,
                 eval_metrics=last_eval,
-                is_best=True,
+                is_best=False,
                 keep_snapshot=True,
+                extra=_extra(),
             )
-            print(f"[stop] reached --max-minutes={args.max_minutes:.1f}; saved latest.pt & best.pt")
+            print(f"[stop] reached --max-minutes={args.max_minutes:.1f}; saved latest.pt")
             break
 
 

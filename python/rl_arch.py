@@ -172,12 +172,19 @@ class StrikerNet(nn.Module):
         d_model: int = 384,
         d_pad: int = 128,
         n_blocks: int = 2,
+        critic_d_model: int = 0,
+        critic_blocks: int = 0,
     ) -> None:
         super().__init__()
         self.action_dim = int(action_dim)
         self.d_model = int(d_model)
         self.d_pad = int(d_pad)
         self.n_blocks = int(n_blocks)
+        # critic_d_model > 0: the critic gets its own encoder + trunk of that width, so
+        # value-loss gradients never touch the actor's features. 0 = legacy shared encoder.
+        self.critic_d_model = int(critic_d_model)
+        self.critic_n_blocks = int(critic_blocks) if critic_blocks > 0 else self.n_blocks
+        cw = self.critic_d_model if self.critic_d_model > 0 else self.d_model
 
         # Core input: q[32] + self_yaw[24] + opp_yaw[24] + ball_yaw[24] + geom[8] = 112
         core_in = NEXTO_Q_DIM + 3 * NEXTO_KV_DIM + 8
@@ -208,11 +215,22 @@ class StrikerNet(nn.Module):
         self.actor_norm = nn.LayerNorm(self.d_model)
         self.actor_head = _ortho_init(nn.Linear(self.d_model, self.action_dim), gain=0.01)
 
+        if self.critic_d_model > 0:
+            self.critic_core_in = nn.Sequential(
+                _ortho_init(nn.Linear(core_in, cw), gain=math.sqrt(2.0)), nn.LayerNorm(cw), nn.SiLU()
+            )
+            self.critic_pad_in = nn.Sequential(
+                _ortho_init(nn.Linear(NUM_PADS * len(PAD_FIELDS), self.d_pad), gain=math.sqrt(2.0)),
+                nn.LayerNorm(self.d_pad), nn.SiLU(),
+            )
+            self.critic_fuse = nn.Sequential(
+                _ortho_init(nn.Linear(cw + self.d_pad, cw), gain=math.sqrt(2.0)), nn.LayerNorm(cw), nn.SiLU()
+            )
         self.critic_blocks = nn.ModuleList(
-            [_PreNormResBlock(self.d_model) for _ in range(self.n_blocks)]
+            [_PreNormResBlock(cw) for _ in range(self.critic_n_blocks)]
         )
-        self.critic_norm = nn.LayerNorm(self.d_model)
-        self.critic_head = _ortho_init(nn.Linear(self.d_model, 1), gain=1.0)
+        self.critic_norm = nn.LayerNorm(cw)
+        self.critic_head = _ortho_init(nn.Linear(cw, 1), gain=1.0)
 
     def arch_config(self) -> dict[str, Any]:
         return {
@@ -222,6 +240,8 @@ class StrikerNet(nn.Module):
             "d_pad": self.d_pad,
             "pad_encoder": "flat",
             "n_blocks": self.n_blocks,
+            "critic_d_model": self.critic_d_model,
+            "critic_blocks": self.critic_n_blocks,
         }
 
     @classmethod
@@ -231,6 +251,8 @@ class StrikerNet(nn.Module):
             d_model=int(cfg.get("d_model", 384)),
             d_pad=int(cfg.get("d_pad", 128)),
             n_blocks=int(cfg.get("n_blocks", 2)),
+            critic_d_model=int(cfg.get("critic_d_model", 0)),
+            critic_blocks=int(cfg.get("critic_blocks", 0)),
         )
 
     @staticmethod
@@ -251,7 +273,10 @@ class StrikerNet(nn.Module):
             kv = obs[..., NEXTO_Q_DIM:].reshape(*obs.shape[:-1], NEXTO_KV_TOKENS, NEXTO_KV_DIM)
         return q, kv[:, :3], kv[:, 3:NEXTO_KV_TOKENS, PAD_FIELDS]
 
-    def _encode(self, obs: Mapping[str, torch.Tensor] | torch.Tensor) -> torch.Tensor:
+    def _features(
+        self, obs: Mapping[str, torch.Tensor] | torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Parameter-free ``(core_feat [B,112], pads_flat [B,170])`` shared by actor and critic."""
         q, toks, pad_toks = self._unpack_obs(obs)
         # Canonicalize slot 0 (Blue) and slot 1 (Orange) into (self, opp).
         is_tok0_self = (toks[:, 0, 0] > 0.5).unsqueeze(-1)
@@ -274,22 +299,29 @@ class StrikerNet(nn.Module):
             (q, self_tok, opp_tok, ball_tok, ball_dist, rel_ball_vel, opp_ball_rel, opp_dist),
             dim=-1,
         )
-        core = self.core_in(core_feat)  # [B, d_model]
+        return core_feat, pad_toks.reshape(pad_toks.shape[0], -1)
 
-        pad_ctx = self.pad_in(pad_toks.reshape(pad_toks.shape[0], -1))
-        return self.fuse(torch.cat((core, pad_ctx), dim=-1))
+    def _encode(self, obs: Mapping[str, torch.Tensor] | torch.Tensor) -> torch.Tensor:
+        core_feat, pads = self._features(obs)
+        return self.fuse(torch.cat((self.core_in(core_feat), self.pad_in(pads)), dim=-1))
 
     def forward_all(
         self, obs: Mapping[str, torch.Tensor] | torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Single-pass ``(logits [B, A], value [B])`` for fast PPO & inference."""
-        h = self._encode(obs)
+        core_feat, pads = self._features(obs)
+        h = self.fuse(torch.cat((self.core_in(core_feat), self.pad_in(pads)), dim=-1))
         ha = h
         for blk in self.actor_blocks:
             ha = blk(ha)
         logits = self.actor_head(self.actor_norm(ha))
 
-        hc = h
+        if self.critic_d_model > 0:
+            hc = self.critic_fuse(
+                torch.cat((self.critic_core_in(core_feat), self.critic_pad_in(pads)), dim=-1)
+            )
+        else:
+            hc = h
         for blk in self.critic_blocks:
             hc = blk(hc)
         value = self.critic_head(self.critic_norm(hc)).squeeze(-1)
@@ -347,6 +379,8 @@ def build_striker_net(
     d_model: int = 384,
     d_pad: int = 128,
     n_blocks: int = 2,
+    critic_d_model: int = 0,
+    critic_blocks: int = 0,
     **_unused: Any,
 ) -> StrikerNet:
     """Profile factory entrypoint for ``python.rl_profile.build_policy``."""
@@ -355,4 +389,6 @@ def build_striker_net(
         d_model=d_model,
         d_pad=d_pad,
         n_blocks=n_blocks,
+        critic_d_model=critic_d_model,
+        critic_blocks=critic_blocks,
     )

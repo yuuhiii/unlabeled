@@ -26,6 +26,12 @@ def goal(ctx: RewardContext) -> torch.Tensor:
     return _f(ctx.scored) - _f(ctx.conceded)
 
 
+@reward("goal_aggressive")
+def goal_aggressive(ctx: RewardContext, aggression_bias: float = 0.2) -> torch.Tensor:
+    """Goal +1, concede -(1 - aggression_bias): a bot that trades goals still nets reward."""
+    return _f(ctx.scored) - (1.0 - aggression_bias) * _f(ctx.conceded)
+
+
 @reward("goal_scored")
 def goal_scored(ctx: RewardContext) -> torch.Tensor:
     return _f(ctx.scored)
@@ -57,6 +63,14 @@ def touch_height(ctx: RewardContext, power: float = 1.0, cap: float = 2044.0) ->
     """Aerial touch: grows with ball height (0 at rest on the floor)."""
     h = ((ctx.cur.ball_pos[..., 2] - BALL_RADIUS) / (cap - BALL_RADIUS)).clamp(0, 1)
     return _f(ctx.touched) * h.pow(power)
+
+
+@reward("aerial_touch")
+def aerial_touch(ctx: RewardContext, max_air_time: float = 1.75, cap: float = 2044.0) -> torch.Tensor:
+    """Touch scaled by min(air time, ball height): wall-pinch height alone can't farm it."""
+    air = (ctx.cur.car.air_time / max_air_time).clamp(0, 1)
+    h = ((ctx.cur.ball_pos[..., 2] - BALL_RADIUS) / (cap - BALL_RADIUS)).clamp(0, 1)
+    return _f(ctx.touched) * torch.minimum(air, h)
 
 
 @reward("touch_toward_goal")

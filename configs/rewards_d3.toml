@@ -1,112 +1,139 @@
-# D3 1v1 reward config for the Python reward stack (tools/train_d3_1v1.py --rewards).
-# Every term is [N,2] GPU torch; labels are what the [rewards] log line and stage
-# overrides refer to. List of built-ins: python/rewards/library.py, nyaa~
+# D3 -> champ 1v1 reward config for the Python reward stack (tools/train_d3_1v1.py --rewards).
 #
-# Balance rule (learned the hard way on v2): per-step shaping must stay small next
-# to scoring. v2 paid 0.04/step for ball proximity + 0.02/step for goal-side, which
-# over the ~13 s discount horizon was worth about one goal, so self-play converged
-# on hugging the ball and camping (goals/min 1.0 -> 0.2, goal-side 98%). Here the
-# main dense signal is ball velocity toward the opponent net, which is zero-sum
-# between the seats (camping earns nothing), and positional terms are tiny.
+# Structure follows the community progression (ZealanL RLGym-PPO-Guide):
+#   start   : learn to hit the ball (touch dominant, no goal reward yet)
+#   score   : learn to score and defend (ball->goal velocity, goals w/ aggression bias)
+#   outplay : aerials, dribbles, flicks, boost management, lower LR
+# Stages open on *behaviour* (eval metrics), not a step count: see [[gate]] below.
 #
-# Add your own: put `@reward("my_term")` functions in a module, list it in
-# `imports`, then reference "my_term" below.
+# Returns are normalized by the trainer (--return-norm, on by default), so only the
+# ratios between weights matter. Per-step terms fire 15x/s and the discount horizon
+# is ~200 steps (gamma 0.995), so a per-step weight w is worth up to ~200*w over the
+# horizon: keep sum(dense) well under the goal weight once goals are on, or the bot
+# farms shaping instead of scoring (what broke v2), nyaa~
 
 imports = []
-device_rewards = false   # the Python stack replaces the profile's GPU-native terms
+device_rewards = false
 
-# ---- outcome (dominant) ----------------------------------------------------
-# Scoring is by far the biggest reward (user request: "very large"); train with
-# --reward-scale ~0.2 so value targets stay well-conditioned at this magnitude.
-[[term]]
-reward = "goal"
-weight = 60.0
+start_lr = 2e-4
+gate_patience = 2   # consecutive evals above threshold before a gate opens
 
-[[term]]
-reward = "goal_speed"
-weight = 8.0
+[[gate]]
+stage = "score"
+metric = "touches_per_min"   # eval: ball touches per arena-minute by the learner
+threshold = 12.0
+lr = 1e-4
 
-[[term]]
-reward = "shot"
-weight = 2.0
+[[gate]]
+stage = "outplay"
+metric = "elo"               # Elo anchored at Nexto = 1500 (1300 ~ 24% goal share vs Nexto)
+threshold = 1300.0
+lr = 8e-5
 
-[[term]]
-reward = "save"
-weight = 3.0
-
-[[term]]
-reward = "clear"
-weight = 0.5
-
-# ---- attacking progress (zero-sum by construction) -------------------------
-[[term]]
-reward = "ball_velocity_to_goal"
-weight = 0.6
-
-[[term]]
-reward = "touch_toward_goal"
-weight = 1.5
-
-# ---- ball control ------------------------------------------------------------
+# ---- start stage weights (guide stage 1: touch 50 / speed 5 / face 1 / air 0.15) ----
 [[term]]
 reward = "touch"
+weight = 5.0
+
+[[term]]
+reward = "speed_toward_ball"
+weight = 0.5
+
+[[term]]
+reward = "face_ball"
 weight = 0.1
 
 [[term]]
-label = "air_touch"
-reward = "touch_height"
-weight = 1.0
-wrap = [{ op = "when", cond = "airborne" }]
+reward = "in_air"
+weight = 0.015
+
+# terms below are off at the start and switched on by later stages
+[[term]]
+label = "goal"
+reward = "goal_aggressive"
+params = { aggression_bias = 0.2 }
+weight = 0.0
+
+[[term]]
+reward = "ball_velocity_to_goal"
+weight = 0.0
+
+[[term]]
+reward = "touch_strength"
+weight = 0.0
+
+[[term]]
+reward = "shot"
+weight = 0.0
+
+[[term]]
+reward = "save"
+weight = 0.0
+
+[[term]]
+reward = "boost_pickup_weighted"
+weight = 0.0
+
+[[term]]
+reward = "save_boost"
+weight = 0.0
+
+[[term]]
+reward = "demo"
+weight = 0.0
+
+[[term]]
+reward = "demoed"
+weight = 0.0
+
+[[term]]
+reward = "aerial_touch"
+weight = 0.0
 
 [[term]]
 reward = "touch_under_pressure"
-weight = 0.3
+weight = 0.0
+
+[[term]]
+reward = "air_dribble"
+weight = 0.0
+
+[[term]]
+reward = "flip_reset"
+weight = 0.0
 
 [[term]]
 label = "dribble_attack"
 reward = "dribble"
-weight = 0.03
-wrap = [{ op = "multiply", reward = "ball_velocity_to_goal" }, { op = "positive" }, { op = "scale", k = 4.0 }]
+weight = 0.0
+wrap = [{ op = "multiply", reward = "ball_velocity_to_goal" }, { op = "positive" }]
 
-[[term]]
-reward = "kickoff_first_touch"
-weight = 1.0
+# ---- score: goals on, touch cut "a lot", ball->goal velocity > speed-to-ball -------
+# Horizon check (~200 steps): speed_toward_ball 0.02 -> <=4, ball_velocity_to_goal
+# 0.05 -> <=10 but zero-sum in practice, goal 20 -> scoring clearly dominates.
+[stage.score]
+goal = 20.0
+ball_velocity_to_goal = 0.05
+touch = 0.3
+touch_strength = 1.5
+speed_toward_ball = 0.02
+face_ball = 0.005
+in_air = 0.002
+shot = 1.5
+save = 3.0
+boost_pickup_weighted = 1.0
+save_boost = 0.003
+demo = 1.0
+demoed = -1.0
 
-# ---- movement & boost (small) ----------------------------------------------
-[[term]]
-reward = "speed_toward_ball"
-weight = 0.015
-
-[[term]]
-reward = "speed"
-weight = 0.004
-
-[[term]]
-reward = "boost_pickup_weighted"
-weight = 0.3
-
-# ---- defence (small, possession-gated so it cannot become camping) --------
-[[term]]
-reward = "shadow"
-weight = 0.008
-
-[[term]]
-reward = "demoed"
-weight = -0.3
-
-[[term]]
-reward = "demo"
-weight = 0.3
-
-# ---- curriculum (stage names come from python/d3_dribble_profile.py) ------
-[stage.stage1_dribble_and_defense]
-goal = 70.0
-air_touch = 0.8
+# ---- outplay: aerials (air time AND height, not wall-farmable), dribbles, pressure --
+[stage.outplay]
+goal = 25.0
+touch = 0.1
+aerial_touch = 3.0
+touch_under_pressure = 0.5
+air_dribble = 0.03
+dribble_attack = 0.03
+flip_reset = 3.0
 speed_toward_ball = 0.01
-
-[stage.stage2_diamond3_1v1_match]
-goal = 80.0
-air_touch = 0.6
-touch = 0.05
-speed_toward_ball = 0.006
-speed = 0.002
+in_air = 0.0

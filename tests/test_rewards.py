@@ -137,9 +137,21 @@ class StackTest(unittest.TestCase):
     def test_shipped_config_loads(self):
         s = RewardStack.from_toml(ROOT / "configs" / "rewards_d3.toml")
         self.assertFalse(s.device_rewards)
-        self.assertTrue(s.set_stage("stage2_diamond3_1v1_match"))
+        goal = s.labels.index("goal")
+        self.assertEqual(float(s.weights[goal]), 0.0)
+        self.assertTrue(s.set_stage("score"))
+        self.assertTrue(s.set_stage("outplay"))
+        self.assertGreater(float(s.weights[goal]), 0.0)
         r = s(ctx(blank(8), blank(8) + torch.randn(8, 2, STATE_DIM)))
         self.assertTrue(bool(torch.isfinite(r).all()))
+
+    def test_goal_aggressive_and_aerial_touch(self):
+        prev, cur = blank(2), blank(2)
+        c = RewardContext(prev, cur, torch.tensor([1, 0]), torch.zeros(2, dtype=torch.bool))
+        g = REWARDS["goal_aggressive"](c, aggression_bias=0.25)
+        self.assertTrue(bool(((g == 0) | (g == 1) | (g == -0.75)).all()))
+        a = REWARDS["aerial_touch"](c)
+        self.assertTrue(bool(((a >= 0) & (a <= 1)).all()))
 
 
 class StateSpecTest(unittest.TestCase):
