@@ -36,6 +36,7 @@ TRAIN_PANELS = [
     ("vf", "Value loss", 1.0),
     ("reward_raw", "Mean raw reward per step", 1.0),
     ("ret_std", "Return std (normalizer)", 1.0),
+    ("steer_change", "Steering change per step (wobble, 0-2)", 1.0),
 ]
 EVAL_PANELS = [
     ("goals_per_min", "Goals per minute (self-play)", 1.0),

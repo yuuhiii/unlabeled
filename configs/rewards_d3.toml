@@ -18,6 +18,11 @@ device_rewards = false
 start_lr = 2e-4
 gate_patience = 3   # consecutive evals above threshold before a gate opens
 
+# Cost per step of changing a control from the previous step (all stages): stops the
+# left/right steering wobble. A full steer flip (-1 -> +1) costs 2 * 0.01 = 0.02;
+# flipping every step for the whole ~200-step horizon would cost ~4 vs 25 for a goal.
+action_smoothness = { steer = 0.01, pitch = 0.005, yaw = 0.005, roll = 0.005 }
+
 [[gate]]
 stage = "score"
 metric = "touches_per_min"   # eval: ball touches per arena-minute by the learner

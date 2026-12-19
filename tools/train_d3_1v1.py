@@ -48,6 +48,7 @@ from python.rl_arch import (
 )
 from python.rl_trainer import RLTrainEnv, compute_gae, loss_mask, team_reward
 from python.nexto_opponent import NextoOpponent
+from python.action_smoothness import ActionSmoothness
 from python.train_tools import OpponentPool, ReturnNormalizer, RunLogger, StageController
 from python.rewards import STATE_OUTPUT, RewardStack
 
@@ -252,6 +253,7 @@ def collect_rollout_fast(
     py_rewards: PyRewards | None = None,
     opponents: list[tuple[int, int, Any]] | None = None,
     reward_scale: float = 1.0,
+    smoothness: Any = None,
 ) -> None:
     """Collect rollout in a single actor-critic pass per step (zero host syncs)."""
     model.eval()
@@ -286,6 +288,9 @@ def collect_rollout_fast(
         buf.rewards[t].copy_(out.rewards)
         if py_rewards is not None:
             buf.rewards[t].add_(py_rewards(out, env))
+        if smoothness is not None:
+            buf.rewards[t].add_(smoothness.penalty(act_2d))
+            smoothness.end_step(out.done)
         if reward_scale != 1.0:
             buf.rewards[t].mul_(reward_scale)
         buf.terminated[t].copy_(out.terminated)
@@ -787,6 +792,11 @@ def main(argv: list[str] | None = None) -> None:
     if args.rewards:
         with open(args.rewards, "rb") as fh:
             stage_cfg = tomllib.load(fh)
+    full_table = qm.table if qm is not None else torch.tensor(
+        build_nexto_action_table(), dtype=torch.float32, device=device)
+    smoothness = ActionSmoothness.from_config(stage_cfg, full_table)
+    if smoothness is not None:
+        print(f"[smoothness] action-change penalty {stage_cfg['action_smoothness']}")
     stages = StageController.from_config(stage_cfg)
     if "stage_ctl" in resumed_extra:
         stages.load_state_dict(resumed_extra["stage_ctl"])
@@ -855,7 +865,8 @@ def main(argv: list[str] | None = None) -> None:
             opp_model = snap.model if snap is not None else (prev_snapshot or getattr(train_model, "_orig_mod", train_model))
             lo = n_nexto + n_qm
             opponents.append((lo, lo + n_pool, SnapshotActor(opp_model, amp_dtype)))
-        collect_rollout_fast(env, train_model, buf, amp_dtype, py_rewards, opponents, args.reward_scale)
+        collect_rollout_fast(env, train_model, buf, amp_dtype, py_rewards, opponents, args.reward_scale,
+                             smoothness)
         raw_rew_mean = buf.rewards.mean().item()
         if normalizer is not None:
             normalizer.normalize_(buf.rewards, buf.terminated.bool() | buf.truncated.bool())
@@ -886,6 +897,7 @@ def main(argv: list[str] | None = None) -> None:
         total_sps = batch_steps / max(t1 - t0, 1e-9)
         rew_mean = raw_rew_mean
         live_frac = loss_mask(buf.terminated, buf.truncated).mean().item()
+        steer_change = smoothness.pop_mean_steer_change() if smoothness is not None else None
         live_goals = live_goal_counts(buf.goal_side, {
             "nexto": (0, n_nexto), "qm": (n_nexto, n_nexto + n_qm),
             "self": (n_nexto + n_qm + n_pool, env.count)})
@@ -899,6 +911,7 @@ def main(argv: list[str] | None = None) -> None:
                 f"live={live_frac:.3f} goals={stats.get('terminated', 0)} t={elapsed_min:.1f}m"
                 + (f" ret_std={normalizer.std.item():.3f}" if normalizer is not None else "")
                 + f" stage={stages.stage_name} elo={pool.learner_elo:.0f}"
+                + (f" steer_chg={steer_change:.3f}" if steer_change is not None else "")
                 + "".join(f" live_vs_{k}={100 * live_goals[f'live_share_vs_{k}']:.0f}%"
                           for k in ("nexto", "qm") if f"live_share_vs_{k}" in live_goals)
             )
@@ -912,7 +925,7 @@ def main(argv: list[str] | None = None) -> None:
                 live_frac=live_frac, episodes_ended=stats.get("terminated", 0),
                 ret_std=normalizer.std.item() if normalizer is not None else None,
                 lr=optimizer.param_groups[0]["lr"], stage=stages.stage_name, elo=pool.learner_elo,
-                reward_terms=reward_terms, **live_goals,
+                reward_terms=reward_terms, steer_change=steer_change, **live_goals,
             )
 
         do_eval = (update % args.eval_interval == 0) or (update == args.updates)
