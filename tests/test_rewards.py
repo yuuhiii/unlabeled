@@ -216,6 +216,13 @@ class StackTest(unittest.TestCase):
         self.assertLess(float(s.weights[s.labels.index("below_supersonic")]), 0.0)
         self.assertLess(float(s.weights[s.labels.index("ground_supersonic_boost")]), 0.0)
 
+    def test_simple_config_pays_outcomes_with_goal_on_top(self):
+        s = RewardStack.from_toml(ROOT / "configs" / "rewards_simple.toml")
+        w = dict(zip(s.labels, (float(x) for x in s.weights)))
+        self.assertEqual(max(w, key=w.get), "goal")
+        self.assertTrue(all(v > 0 for v in w.values()))
+        self.assertLessEqual(len(w), 12)
+
     def test_ground_supersonic_boost_flags_wasted_boost_only(self):
         def scene(speed=2300.0, ground=1.0, boost_prev=50.0, boost_cur=48.0):
             prev, cur = blank(), blank()

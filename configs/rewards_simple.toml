@@ -1,0 +1,70 @@
+# Lean 1v1 rewards (tools/train_d3_1v1.py --rewards configs/rewards_simple.toml).
+#
+# The staged d3 config grew a term for every habit we wanted (aerial approach, back
+# post, boost floor, speed floor...), and the bot learned to collect those instead of
+# winning. This one pays for outcomes only: goals, hard touches, the ball moving at
+# their net, saves, and kickoffs. Everything a car gets, the other car loses
+# (mirrored or zero_sum), so self-play can't farm it. Start it from the trained
+# network (--init-weights) so it keeps its mechanics, nyaa~
+#
+# Horizon check (~200 steps at 15 Hz, gamma 0.995): the only dense terms are
+# ball_velocity_to_goal (<= ~10, zero-sum) and speed_toward_ball (<= ~2), both
+# well under one goal.
+
+imports = []
+device_rewards = false
+start_lr = 8e-5        # fine-tuning a trained network
+
+action_smoothness = { steer = 0.01, pitch = 0.005, yaw = 0.005, roll = 0.005 }
+
+[[term]]
+reward = "goal"                    # signed: +10 scored, -10 conceded
+weight = 10.0
+
+[[term]]
+reward = "ball_velocity_to_goal"   # mirrored per seat, so already zero-sum
+weight = 0.05
+
+[[term]]
+reward = "touch_strength"          # hard hits only; a ball resting on the roof pays ~0
+weight = 1.0
+wrap = [{ op = "zero_sum" }]
+
+[[term]]
+reward = "aerial_touch"            # winning the ball in the air, not just jumping
+weight = 1.5
+wrap = [{ op = "zero_sum" }]
+
+[[term]]
+reward = "save"
+weight = 2.0
+wrap = [{ op = "zero_sum" }]
+
+[[term]]
+reward = "demo"
+weight = 0.5
+wrap = [{ op = "zero_sum" }]
+
+[[term]]
+reward = "boost_pickup_weighted"   # small: enough to keep the tank useful
+weight = 0.3
+
+[[term]]
+reward = "speed_toward_ball"       # tiny nudge against standing around
+weight = 0.01
+
+[[term]]
+label = "kickoff_speed"
+reward = "speed_toward_ball"
+weight = 0.05
+wrap = [{ op = "when", cond = "kickoff" }]
+
+[[term]]
+label = "kickoff_win"
+reward = "kickoff_first_touch"
+weight = 2.0
+wrap = [{ op = "zero_sum" }]
+
+[[term]]
+reward = "kickoff_outcome"         # ball's speed toward their half, mirrored per seat
+weight = 3.0
