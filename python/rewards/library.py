@@ -82,7 +82,13 @@ def touch_toward_goal(ctx: RewardContext) -> torch.Tensor:
 
 @reward("shot")
 def shot(ctx: RewardContext) -> torch.Tensor:
-    return _f(ctx.touched & ctx.ball_heading_opp_goal)
+    """A touch that puts the ball on target when it was not already.
+
+    Only the change counts: re-touching a ball that is already rolling at the net
+    (a dribble toward goal) would otherwise pay every step of the carry.
+    """
+    was_on_target = _on_target(ctx.prev.ball_pos, ctx.prev.ball_vel, FIELD_HALF_Y)
+    return _f(ctx.touched & ctx.ball_heading_opp_goal & ~was_on_target)
 
 
 @reward("save")

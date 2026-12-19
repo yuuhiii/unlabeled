@@ -166,6 +166,20 @@ class StackTest(unittest.TestCase):
         r = REWARDS["touch_under_pressure"](ctx(prev, cur))[:, 0]
         torch.testing.assert_close(r, torch.tensor([0.0, 1.0]))
 
+    def test_shot_pays_once_not_every_dribble_touch(self):
+        cur = blank(2)
+        cur[..., EVENT_OFFSET + 1] = 0.0                 # seat 0 touches ...
+        cur[:, 0, 1] = 4000.0                            # ... ball near their net
+        cur[:, 0, SELF_OFFSET + 1] = 3900.0
+        cur[:, 0, 4] = 1500.0                            # rolling at the goal
+        cur[:, 0, OPP_OFFSET + 1] = -3000.0
+        prev = blank(2)
+        prev[:, 0, 1] = 3950.0
+        prev[0, 0, 4] = 1500.0                           # arena 0: already on target (dribble)
+        prev[1, 0, 3] = 800.0                            # arena 1: rolling sideways before
+        r = REWARDS["shot"](ctx(prev, cur))[:, 0]
+        torch.testing.assert_close(r, torch.tensor([0.0, 1.0]))
+
     def test_goal_aggressive_and_aerial_touch(self):
         prev, cur = blank(2), blank(2)
         c = RewardContext(prev, cur, torch.tensor([1, 0]), torch.zeros(2, dtype=torch.bool))

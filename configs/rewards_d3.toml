@@ -93,6 +93,7 @@ weight = 0.0
 [[term]]
 reward = "touch_under_pressure"
 weight = 0.0
+wrap = [{ op = "zero_sum" }]       # a press battle flips "who was nearer" every step: both cars farmed it
 
 [[term]]
 reward = "air_dribble"
