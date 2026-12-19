@@ -788,8 +788,7 @@ def main(argv: list[str] | None = None) -> None:
     nexto: NextoOpponent | None = None
     n_nexto = 0
     if args.nexto:
-        nexto = NextoOpponent(args.nexto, device, kickoff_table=torch.tensor(
-            build_nexto_action_table(), dtype=torch.float32, device=device))
+        nexto = NextoOpponent(args.nexto, device)
         n_nexto = int(round(env.count * args.nexto_frac))
     qm = None
     n_qm = 0
