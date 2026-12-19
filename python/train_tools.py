@@ -7,11 +7,54 @@ eval time, nyaa~
 from __future__ import annotations
 
 import copy
+import json
+import math
 import random
+import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 import torch
+
+
+class RunLogger:
+    """Append-only JSONL run log for graphs (``tools/plot_run.py`` reads it).
+
+    One object per line, each with ``kind``: ``meta`` (once per launch: args and
+    reward config), ``train`` (per log interval), ``eval``, ``stage`` (gate opened),
+    ``pool`` (snapshot added), ``stop``. Every row carries ``update``,
+    ``total_agent_steps`` and ``wall_min`` so any series can be plotted against
+    steps or time. Lines are flushed immediately: a crash keeps everything so far.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._t0 = time.time()
+        self._fh = open(self.path, "a", encoding="utf-8")
+
+    @staticmethod
+    def _clean(v: Any) -> Any:
+        if isinstance(v, torch.Tensor):
+            v = v.item() if v.numel() == 1 else v.tolist()
+        if isinstance(v, float) and not math.isfinite(v):
+            return None
+        if isinstance(v, dict):
+            return {str(k): RunLogger._clean(x) for k, x in v.items()}
+        if isinstance(v, (list, tuple)):
+            return [RunLogger._clean(x) for x in v]
+        return v
+
+    def log(self, kind: str, update: int, total_agent_steps: int, **fields: Any) -> None:
+        row = {"kind": kind, "update": int(update), "total_agent_steps": int(total_agent_steps),
+               "wall_min": round((time.time() - self._t0) / 60.0, 4), "unix": round(time.time(), 1)}
+        row.update(self._clean(fields))
+        self._fh.write(json.dumps(row) + "\n")
+        self._fh.flush()
+
+    def close(self) -> None:
+        self._fh.close()
 
 
 class ReturnNormalizer:

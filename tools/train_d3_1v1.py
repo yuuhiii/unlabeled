@@ -48,7 +48,7 @@ from python.rl_arch import (
 )
 from python.rl_trainer import RLTrainEnv, compute_gae, loss_mask, team_reward
 from python.nexto_opponent import NextoOpponent
-from python.train_tools import OpponentPool, ReturnNormalizer, StageController
+from python.train_tools import OpponentPool, ReturnNormalizer, RunLogger, StageController
 from python.rewards import STATE_OUTPUT, RewardStack
 
 
@@ -732,6 +732,15 @@ def main(argv: list[str] | None = None) -> None:
         f"mb={args.minibatch_size} amp={amp_dtype} compile={args.compile}"
     )
 
+    runlog = RunLogger(ckpt_dir / "run.jsonl")
+    runlog.log(
+        "meta", start_update - 1, total_agent_steps,
+        args=vars(args), params=n_params, actor_params=sum(
+            p.numel() for name, p in model.named_parameters() if not name.startswith("critic")),
+        arenas={"total": env.count, "nexto": n_nexto, "pool": n_pool,
+                "self_play": env.count - n_nexto - n_pool},
+        reward_config=stage_cfg, resumed=resume_path is not None and resume_path.exists(),
+    )
     run_start = time.perf_counter()
     last_eval: dict[str, float] = {}
 
@@ -808,6 +817,14 @@ def main(argv: list[str] | None = None) -> None:
                 reward_terms = py_rewards.stack.pop_breakdown()
                 top = sorted(reward_terms.items(), key=lambda kv: -abs(kv[1]))[:8]
                 print("  [rewards] " + " ".join(f"{k}={v:+.4f}" for k, v in top))
+            runlog.log(
+                "train", update, total_agent_steps,
+                roll_sps=roll_sps, e2e_sps=total_sps, reward_raw=rew_mean, pg=pg, vf=vf, ent=ent, kl=kl,
+                live_frac=live_frac, episodes_ended=stats.get("terminated", 0),
+                ret_std=normalizer.std.item() if normalizer is not None else None,
+                lr=optimizer.param_groups[0]["lr"], stage=stages.stage_name, elo=pool.learner_elo,
+                reward_terms=reward_terms,
+            )
 
         do_eval = (update % args.eval_interval == 0) or (update == args.updates)
         do_save = (update % args.save_interval == 0) or (update == args.updates)
@@ -841,8 +858,12 @@ def main(argv: list[str] | None = None) -> None:
                     _set_optimizer_lr(optimizer, opened.lr)
                 print(f"[stages] update={update} gate '{opened.metric}>={opened.threshold:g}' opened "
                       f"-> stage '{opened.stage}' lr={opened.lr}")
+                runlog.log("stage", update, total_agent_steps, stage=opened.stage, metric=opened.metric,
+                           threshold=opened.threshold, value=last_eval.get(opened.metric), lr=opened.lr)
             if update % args.pool_every == 0:
                 pool.add(raw_m, update)
+                runlog.log("pool", update, total_agent_steps, size=len(pool.snapshots),
+                           snapshot_elo=pool.learner_elo)
             # Composite D3 quality score for best.pt selection
             score = pool.learner_elo if (nexto is not None or pool.snapshots) else (
                 6.0 * last_eval.get("win_rate_vs_nexto", 0.0)
@@ -870,6 +891,8 @@ def main(argv: list[str] | None = None) -> None:
                    if "win_rate_vs_nexto" in last_eval else "")
                 + f"{'(NEW BEST)' if is_best else ''}"
             )
+            runlog.log("eval", update, total_agent_steps, stage=stages.stage_name, is_best=is_best,
+                       **last_eval)
             with open(metrics_path, "a", encoding="utf-8") as fh:
                 fh.write(
                     json.dumps(
@@ -936,6 +959,7 @@ def main(argv: list[str] | None = None) -> None:
                 extra=_extra(),
             )
             print(f"[stop] reached --max-minutes={args.max_minutes:.1f}; saved latest.pt")
+            runlog.log("stop", update, total_agent_steps, reason="max_minutes")
             break
 
 

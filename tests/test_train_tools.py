@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 
 from python.rl_arch import StrikerNet  # noqa: E402
 from python.train_tools import (  # noqa: E402
-    OpponentPool, ReturnNormalizer, StageController, elo_expected, elo_update,
+    OpponentPool, ReturnNormalizer, RunLogger, StageController, elo_expected, elo_update,
 )
 
 
@@ -96,6 +96,23 @@ class StageControllerTest(unittest.TestCase):
         c.observe({"elo": 1350})
         self.assertEqual(c.observe({"elo": 1350}).stage, "outplay")
         self.assertIsNone(c.observe({"elo": 9999}))
+
+
+class RunLoggerTest(unittest.TestCase):
+    def test_rows_are_json_with_common_fields(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            lg = RunLogger(Path(d) / "run.jsonl")
+            lg.log("train", 5, 1000, ent=torch.tensor(3.5), bad=float("nan"), terms={"goal": 0.1})
+            lg.log("stage", 6, 1200, stage="score")
+            lg.close()
+            rows = [json.loads(line) for line in open(Path(d) / "run.jsonl", encoding="utf-8")]
+        self.assertEqual([r["kind"] for r in rows], ["train", "stage"])
+        self.assertEqual(rows[0]["ent"], 3.5)
+        self.assertIsNone(rows[0]["bad"])
+        self.assertEqual(rows[0]["terms"]["goal"], 0.1)
+        self.assertTrue(all("wall_min" in r and "total_agent_steps" in r for r in rows))
 
 
 class CriticTest(unittest.TestCase):
