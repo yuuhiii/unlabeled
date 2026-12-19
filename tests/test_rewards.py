@@ -143,6 +143,9 @@ class StateSpecTest(unittest.TestCase):
         self.assertEqual([o["name"] for o in spec["outputs"]], ["q", "kv", "state"])
         self.assertEqual(spec["outputs"][2]["shape"]["sizes"], [2, STATE_DIM])
         self.assertEqual(len(base["outputs"]), 2)
+        sec = spec["sections"][-1]
+        self.assertTrue(sec["team_mirror"])
+        self.assertEqual(sec["frame"], "team_mirror")  # lowering rejects world+mirror
 
 
 if __name__ == "__main__":

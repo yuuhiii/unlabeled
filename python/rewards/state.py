@@ -54,7 +54,7 @@ def state_section(output_id: int) -> dict[str, Any]:
         "start_offset": 0,
         "scope": "per_player",
         "team_mirror": True,
-        "frame": "world",
+        "frame": "team_mirror",
         "anchor": "ball",
         "fields": (
             _fields("ball", BALL_FIELDS)
