@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from python.rl_arch import ACTION_DIM_90, build_action_table_90
+from python.rl_arch import ACTION_DIM_90, build_nexto_action_table
 from python.rl_profile import TrainingProfile
 from python.rl_profile_schedule import ProfileSchedule
 from python.rewards.state import with_state_output
@@ -239,7 +239,7 @@ def build_d3_profile(
     with_state: bool = False,
 ) -> TrainingProfile:
     """Build a validated, serializable :class:`TrainingProfile` for D3 1v1."""
-    action_table = build_action_table_90().tolist()
+    action_table = build_nexto_action_table().tolist()  # shared with the Nexto opponent
     reward_spec = build_d3_reward_spec().to_dict()
     reset_spec = build_d3_reset_spec().to_dict()
 

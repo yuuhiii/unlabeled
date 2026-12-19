@@ -41,6 +41,7 @@ from python.rl_arch import (
     PACKED_KV_DIM,
     StrikerNet,
     build_action_table_90,
+    build_nexto_action_table,
     pack_kv,
 )
 from python.rl_trainer import RLTrainEnv, compute_gae, loss_mask, team_reward
@@ -467,7 +468,7 @@ def _save_checkpoint(
         "obs_profile": "nexto",
         "ticks": int(ticks),
         "arch_config": raw_model.arch_config(),
-        "action_table": build_action_table_90().tolist(),
+        "action_table": build_nexto_action_table().tolist(),
         "model_state_dict": raw_model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "update": int(update),

@@ -46,6 +46,34 @@ def pack_kv(kv: torch.Tensor) -> torch.Tensor:
     return torch.cat((toks, pads), dim=-1)
 
 
+def build_nexto_action_table() -> np.ndarray:
+    """Nexto's exact 90-row lookup table (Rolv-Arild/Necto ``Agent.make_lookup_table``).
+
+    Training on this table lets Nexto's action indices drive the same env as our
+    policy, so it can be a live opponent. Channels as in ``build_action_table_90``.
+    """
+    actions: list[list[float]] = []
+    for throttle in (-1, 0, 1):
+        for steer in (-1, 0, 1):
+            for boost in (0, 1):
+                for handbrake in (0, 1):
+                    if boost == 1 and throttle != 1:
+                        continue
+                    actions.append([throttle or boost, steer, 0, steer, 0, 0, boost, handbrake])
+    for pitch in (-1, 0, 1):
+        for yaw in (-1, 0, 1):
+            for roll in (-1, 0, 1):
+                for jump in (0, 1):
+                    for boost in (0, 1):
+                        if jump == 1 and yaw != 0:
+                            continue
+                        if pitch == roll == jump == 0:
+                            continue
+                        handbrake = jump == 1 and (pitch != 0 or yaw != 0 or roll != 0)
+                        actions.append([boost, yaw, pitch, yaw, roll, jump, boost, float(handbrake)])
+    return np.asarray(actions, dtype=np.float32)
+
+
 def build_action_table_90() -> np.ndarray:
     """Return the standard 90-action Rocket League discrete lookup table.
 

@@ -17,7 +17,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 
-from rl_arch import StrikerNet, build_action_table_90  # noqa: E402
+from rl_arch import StrikerNet, build_nexto_action_table  # noqa: E402
 
 BOT_DIR = ROOT / "rlbot_d3_bot"
 
@@ -43,7 +43,7 @@ def random_payload(seed: int) -> dict:
     return slim_payload(
         {
             "arch_config": net.arch_config(),
-            "action_table": build_action_table_90().tolist(),
+            "action_table": build_nexto_action_table().tolist(),
             "model_state_dict": net.state_dict(),
         }
     )
