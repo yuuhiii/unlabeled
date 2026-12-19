@@ -898,6 +898,9 @@ def main(argv: list[str] | None = None) -> None:
         rew_mean = raw_rew_mean
         live_frac = loss_mask(buf.terminated, buf.truncated).mean().item()
         steer_change = smoothness.pop_mean_steer_change() if smoothness is not None else None
+        # Blue is always the learner: how often it holds handbrake / boost this rollout.
+        blue_ctl = full_table[buf.actions[:, :, 0].long()]
+        handbrake_pct, boost_pct = (100.0 * blue_ctl[..., [7, 6]].mean((0, 1))).tolist()
         live_goals = live_goal_counts(buf.goal_side, {
             "nexto": (0, n_nexto), "qm": (n_nexto, n_nexto + n_qm),
             "self": (n_nexto + n_qm + n_pool, env.count)})
@@ -912,6 +915,7 @@ def main(argv: list[str] | None = None) -> None:
                 + (f" ret_std={normalizer.std.item():.3f}" if normalizer is not None else "")
                 + f" stage={stages.stage_name} elo={pool.learner_elo:.0f}"
                 + (f" steer_chg={steer_change:.3f}" if steer_change is not None else "")
+                + f" hb={handbrake_pct:.1f}% boost={boost_pct:.0f}%"
                 + "".join(f" live_vs_{k}={100 * live_goals[f'live_share_vs_{k}']:.0f}%"
                           for k in ("nexto", "qm") if f"live_share_vs_{k}" in live_goals)
             )
@@ -925,7 +929,8 @@ def main(argv: list[str] | None = None) -> None:
                 live_frac=live_frac, episodes_ended=stats.get("terminated", 0),
                 ret_std=normalizer.std.item() if normalizer is not None else None,
                 lr=optimizer.param_groups[0]["lr"], stage=stages.stage_name, elo=pool.learner_elo,
-                reward_terms=reward_terms, steer_change=steer_change, **live_goals,
+                reward_terms=reward_terms, steer_change=steer_change,
+                handbrake_pct=handbrake_pct, boost_pct=boost_pct, **live_goals,
             )
 
         do_eval = (update % args.eval_interval == 0) or (update == args.updates)
