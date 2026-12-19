@@ -51,12 +51,23 @@ EVAL_PANELS = [
 
 
 def load(run_dir: Path) -> list[dict]:
-    rows = []
+    """Read run.jsonl; a resume replaces the rows it re-trains.
+
+    A launch that resumes from an older checkpoint re-runs updates the previous
+    launch already logged (everything after its last save). Its ``meta`` row
+    carries the resume update, so earlier rows past that point are dropped:
+    otherwise every line doubles back on itself at the restart.
+    """
+    rows: list[dict] = []
     with open(run_dir / "run.jsonl", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
-            if line:
-                rows.append(json.loads(line))
+            if not line:
+                continue
+            r = json.loads(line)
+            if r["kind"] == "meta":
+                rows = [x for x in rows if x["kind"] == "meta" or x["update"] <= r["update"]]
+            rows.append(r)
     return rows
 
 
