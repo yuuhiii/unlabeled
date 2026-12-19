@@ -57,6 +57,11 @@ weight = 0.0
 wrap = [{ op = "unless", cond = "opponent_aerial_threat" }]
 
 [[term]]
+reward = "aerial_clear"         # aerial touch in our half sending the ball away from our net
+weight = 0.0
+wrap = [{ op = "zero_sum" }]    # one car could lob for the other to clear
+
+[[term]]
 reward = "back_post"            # potential: moving to the back post pays, leaving it costs
 weight = 0.0
 potential = 0.995
@@ -189,6 +194,8 @@ aerial_touch = 4.0
 # Fast aerials (boost held on the way up, double jump): an aerial is ~10-20 steps, so
 # <= ~1.6 per aerial vs 4 for winning the touch and 25 for a goal.
 aerial_approach = 0.08
+# Going up to put a dangerous high ball away: a 3000 uu/s clear pays 1.5.
+aerial_clear = 3.0
 touch_under_pressure = 0.5
 air_dribble = 0.03
 dribble_attack = 0.03

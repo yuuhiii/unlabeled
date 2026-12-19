@@ -187,17 +187,33 @@ def face_ball(ctx: RewardContext) -> torch.Tensor:
 
 
 @reward("aerial_approach")
-def aerial_approach(ctx: RewardContext, ball_height: float = 500.0) -> torch.Tensor:
+def aerial_approach(ctx: RewardContext, ball_height: float = 500.0, full_height: float = 1500.0) -> torch.Tensor:
     """Airborne and closing on a high ball: rewards fast aerials, not just the touch.
 
     Speed toward the ball (0-1 of max car speed) while our car is off the ground and the
     ball is above ``ball_height``. Holding boost on the way up and the second jump are what
     make that speed high, so a fast aerial pays most; jump/boost inputs themselves are
-    never paid (paying an input gets it spammed).
+    never paid (paying an input gets it spammed). Scaled by ball height (full at
+    ``full_height``, a third at ``ball_height``), so the high aerials that win or clear the
+    ball pay most and little pop-ups little.
     """
-    up = (ctx.cur.car.on_ground < 0.5) & (ctx.cur.ball_pos[..., 2] > ball_height)
+    z = ctx.cur.ball_pos[..., 2]
+    up = (ctx.cur.car.on_ground < 0.5) & (z > ball_height)
     closing = (_dot(ctx.cur.car.vel, ctx.dir_to_ball) / CAR_MAX_SPEED).clamp(0, 1)
-    return closing * up
+    return closing * (z / full_height).clamp(max=1.0) * up
+
+
+@reward("aerial_clear")
+def aerial_clear(ctx: RewardContext, min_height: float = 300.0) -> torch.Tensor:
+    """Aerial touch in our half that sends the ball away from our net, by its speed.
+
+    Going up to put a dangerous high ball away before the opponent can make a play.
+    Wrap it zero_sum in the config: one car can lob for the other to clear.
+    """
+    airborne = (ctx.cur.car.on_ground < 0.5) & (ctx.cur.ball_pos[..., 2] > min_height)
+    own_half = ctx.prev.ball_pos[..., 1] < 0
+    away = (ctx.cur.ball_vel[..., 1] / BALL_MAX_SPEED).clamp(0, 1)
+    return _f(ctx.touched & airborne & own_half) * away
 
 
 @reward("in_air")

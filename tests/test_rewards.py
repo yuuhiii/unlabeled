@@ -212,7 +212,8 @@ class StackTest(unittest.TestCase):
             s[0, 0, SELF_OFFSET + 16] = ground
             return REWARDS["aerial_approach"](ctx(blank(), s))[0, 0].item()
         fast, slow = scene(), scene(vel=(0.0, 600.0, 300.0))
-        self.assertGreater(fast, 0.75)
+        self.assertGreater(scene(ball_z=1600.0), scene(ball_z=600.0) * 2)  # high balls pay most
+        self.assertGreater(fast, 0.45)
         self.assertGreater(fast, slow * 2)
         self.assertEqual(scene(ground=1.0), 0.0)                    # still on the ground
         self.assertEqual(scene(ball_z=200.0), 0.0)                  # ball not high
@@ -221,6 +222,22 @@ class StackTest(unittest.TestCase):
         st.set_stage("score")
         st.set_stage("outplay")
         self.assertGreater(float(st.weights[st.labels.index("aerial_approach")]), 0.0)
+
+    def test_aerial_clear_pays_putting_a_high_ball_away_from_our_net(self):
+        def scene(ball_y=-3000.0, vy=3000.0, ground=0.0, touched=True):
+            prev, cur = blank(), blank()
+            for st in (prev, cur):
+                st[0, 0, 0:3] = torch.tensor([0.0, ball_y, 900.0])
+            cur[0, 0, 4] = vy
+            cur[0, 0, SELF_OFFSET:SELF_OFFSET + 3] = torch.tensor([0.0, ball_y - 150.0, 800.0])  # at the ball
+            cur[0, 0, SELF_OFFSET + 16] = ground
+            cur[0, 0, EVENT_OFFSET + 1] = 0.0 if touched else 5.0
+            return REWARDS["aerial_clear"](ctx(prev, cur))[0, 0].item()
+        self.assertAlmostEqual(scene(), 0.5, places=4)
+        self.assertEqual(scene(vy=-3000.0), 0.0)            # knocked toward our own net
+        self.assertEqual(scene(ball_y=2000.0), 0.0)         # their half: not a clear
+        self.assertEqual(scene(ground=1.0), 0.0)            # not an aerial
+        self.assertEqual(scene(touched=False), 0.0)
 
     def test_kickoff_outcome_is_zero_sum(self):
         prev, cur = blank(4), blank(4)
