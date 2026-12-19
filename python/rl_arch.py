@@ -237,8 +237,7 @@ class StrikerNet(nn.Module):
         bsz = core.shape[0]
         q_pad = self.pad_q(core).view(bsz, self.n_heads, self.head_dim)
         kv_pad = self.pad_kv(pad_toks).view(bsz, 34, 2, self.n_heads, self.head_dim)
-        k_pad = kv_pad[:, :, 0]
-        v_pad = kv_pad[:, :, 1]
+        k_pad, v_pad = kv_pad.unbind(2)
         scores = torch.einsum("bhd,bthd->bht", q_pad, k_pad) * (self.head_dim ** -0.5)
         weights = torch.softmax(scores.float(), dim=-1).to(v_pad.dtype)
         pad_ctx = torch.einsum("bht,bthd->bhd", weights, v_pad)
