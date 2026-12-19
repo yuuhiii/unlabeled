@@ -41,6 +41,18 @@ class EulerTest(unittest.TestCase):
         np.testing.assert_allclose(torch.stack((p, y, r), -1).numpy(), ang, atol=1e-4)
 
 
+@unittest.skipIf(ort is None, "onnx/onnxruntime not installed")
+class SpecTest(unittest.TestCase):
+    def test_qm_output_fits_rlch_section_limit_and_covers_every_column(self):
+        from python.qm_opponent import MAX_SECTION_FIELDS, with_qm_output
+        spec = with_qm_output({"outputs": [], "sections": []})
+        covered = []
+        for s in spec["sections"]:
+            self.assertLessEqual(len(s["fields"]), MAX_SECTION_FIELDS)
+            covered += range(s["start_offset"], s["start_offset"] + len(s["fields"]))
+        self.assertEqual(covered, list(range(QM_DIM)))
+
+
 def _raw(m, pad_locs, rng):
     nb, nc = len(BALL_FIELDS), len(CAR_FIELDS)
     raw = np.zeros((m, QM_DIM), np.float32)

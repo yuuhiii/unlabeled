@@ -40,6 +40,7 @@ QM_DIM = len(BALL_FIELDS) + 2 * len(CAR_FIELDS) + N_PADS * len(PAD_FIELDS) + 1
 _C = {name: k for k, name in enumerate(CAR_FIELDS)}
 OCTANE_HITBOX = (120.507, 86.6994, 38.6591, 13.8757, 0.0, 20.755)
 TICKS = 8
+MAX_SECTION_FIELDS = 128  # rlch caps one scalar block at 128 fields
 
 
 def _field(source: str, prop: str, slot: int = 0) -> dict[str, Any]:
@@ -57,9 +58,10 @@ def with_qm_output(obs_spec: dict[str, Any]) -> dict[str, Any]:
               + [_field("opponent_car", p) for p in CAR_FIELDS]
               + [_field("boost_pad", p, s) for s in range(N_PADS) for p in PAD_FIELDS]
               + [_field("event_context", "episode_step")])
-    spec["sections"].append({"kind": "scalar", "output_id": output_id, "start_offset": 0,
-                             "scope": "per_player", "team_mirror": False, "frame": "world",
-                             "anchor": "ball", "fields": fields})
+    for lo in range(0, len(fields), MAX_SECTION_FIELDS):
+        spec["sections"].append({"kind": "scalar", "output_id": output_id, "start_offset": lo,
+                                 "scope": "per_player", "team_mirror": False, "frame": "world",
+                                 "anchor": "ball", "fields": fields[lo:lo + MAX_SECTION_FIELDS]})
     return spec
 
 
