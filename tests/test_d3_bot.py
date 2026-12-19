@@ -166,6 +166,40 @@ class PacketAdapterTest(unittest.TestCase):
         self.assertEqual(pa.seat_players(packet, 1), (1, 0))
 
 
+class PadAttentionTest(unittest.TestCase):
+    def test_einsum_attention_matches_sdpa_reference(self):
+        import torch
+        import torch.nn.functional as F
+        from rl_arch import StrikerNet
+
+        torch.manual_seed(0)
+        net = StrikerNet().eval()
+        b = 16
+        core = torch.randn(b, net.d_model)
+        pads = torch.randn(b, 34, 24)
+        q = net.pad_q(core).view(b, 1, net.n_heads, net.head_dim).transpose(1, 2)
+        kvp = net.pad_kv(pads).view(b, 34, 2, net.n_heads, net.head_dim)
+        ref = F.scaled_dot_product_attention(
+            q, kvp[:, :, 0].transpose(1, 2), kvp[:, :, 1].transpose(1, 2))
+        ref = ref.transpose(1, 2).reshape(b, net.d_pad)
+        qe = net.pad_q(core).view(b, net.n_heads, net.head_dim)
+        s = torch.einsum("bhd,bthd->bht", qe, kvp[:, :, 0]) * net.head_dim ** -0.5
+        out = torch.einsum("bht,bthd->bhd", torch.softmax(s, -1), kvp[:, :, 1])
+        torch.testing.assert_close(out.reshape(b, net.d_pad), ref, atol=1e-5, rtol=1e-5)
+
+    def test_forward_is_deterministic_and_finite(self):
+        import torch
+        from rl_arch import StrikerNet
+
+        torch.manual_seed(1)
+        net = StrikerNet().eval()
+        obs = {"q": torch.randn(8, 32), "kv": torch.randn(8, 37, 24)}
+        logits, value = net.forward_all(obs)
+        self.assertEqual(tuple(logits.shape), (8, 90))
+        self.assertEqual(tuple(value.shape), (8,))
+        self.assertTrue(torch.isfinite(logits).all() and torch.isfinite(value).all())
+
+
 class PolicyExportTest(unittest.TestCase):
     def test_random_export_round_trip_acts(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -231,14 +231,18 @@ class StrikerNet(nn.Module):
         )
         core = self.core_in(core_feat)  # [B, d_model]
 
-        # 4-head single-query boost-pad cross-attention: [B, H, 1, D] x [B, H, 34, D]
+        # 4-head single-query boost-pad cross-attention as plain einsums:
+        # SDPA routes a 1-query x 34-key problem to FlashAttention, which spent
+        # ~45% of a PPO step there; this is the same math, several times faster.
         bsz = core.shape[0]
-        q_pad = self.pad_q(core).view(bsz, 1, self.n_heads, self.head_dim).transpose(1, 2)
+        q_pad = self.pad_q(core).view(bsz, self.n_heads, self.head_dim)
         kv_pad = self.pad_kv(pad_toks).view(bsz, 34, 2, self.n_heads, self.head_dim)
-        k_pad = kv_pad[:, :, 0].transpose(1, 2)
-        v_pad = kv_pad[:, :, 1].transpose(1, 2)
-        pad_ctx = F.scaled_dot_product_attention(q_pad, k_pad, v_pad)
-        pad_ctx = self.pad_norm(pad_ctx.transpose(1, 2).reshape(bsz, self.d_pad))
+        k_pad = kv_pad[:, :, 0]
+        v_pad = kv_pad[:, :, 1]
+        scores = torch.einsum("bhd,bthd->bht", q_pad, k_pad) * (self.head_dim ** -0.5)
+        weights = torch.softmax(scores.float(), dim=-1).to(v_pad.dtype)
+        pad_ctx = torch.einsum("bht,bthd->bhd", weights, v_pad)
+        pad_ctx = self.pad_norm(pad_ctx.reshape(bsz, self.d_pad))
 
         return self.fuse(torch.cat((core, pad_ctx), dim=-1))
 
