@@ -35,6 +35,15 @@ NEXTO_KV_DIM = 24
 NEXTO_FLAT_DIM = NEXTO_Q_DIM + NEXTO_KV_TOKENS * NEXTO_KV_DIM  # 920
 NUM_PADS = NEXTO_KV_TOKENS - 3
 PAD_FIELDS = [5, 6, 7, 20, 21]  # yaw-local pos xyz, size, active
+# Packed kv: the 3 car/ball tokens in full + only the pad fields the net reads.
+PACKED_KV_DIM = 3 * NEXTO_KV_DIM + NUM_PADS * len(PAD_FIELDS)  # 242 vs 888
+
+
+def pack_kv(kv: torch.Tensor) -> torch.Tensor:
+    """``[..., 37, 24] -> [..., 242]``: lossless for StrikerNet, 3.7x less memory traffic :3"""
+    toks = kv[..., :3, :].flatten(-2)
+    pads = kv[..., 3:NEXTO_KV_TOKENS, PAD_FIELDS].flatten(-2)
+    return torch.cat((toks, pads), dim=-1)
 
 
 def build_action_table_90() -> np.ndarray:
@@ -197,22 +206,30 @@ class StrikerNet(nn.Module):
         )
 
     @staticmethod
-    def _unpack_obs(obs: Mapping[str, torch.Tensor] | torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _unpack_obs(
+        obs: Mapping[str, torch.Tensor] | torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(q [B,32], tokens [B,3,24], pads [B,34,5])`` from full or packed obs."""
+        if isinstance(obs, Mapping) and "kvp" in obs:
+            q, kvp = obs["q"], obs["kvp"]
+            toks = kvp[:, : 3 * NEXTO_KV_DIM].reshape(-1, 3, NEXTO_KV_DIM)
+            pads = kvp[:, 3 * NEXTO_KV_DIM :].reshape(-1, NUM_PADS, len(PAD_FIELDS))
+            return q, toks, pads
         if isinstance(obs, Mapping):
-            return obs["q"], obs["kv"]
-        # Flat fallback: [B, 920] -> q [B, 32], kv [B, 37, 24]
-        q = obs[..., :NEXTO_Q_DIM]
-        kv = obs[..., NEXTO_Q_DIM:].reshape(*obs.shape[:-1], NEXTO_KV_TOKENS, NEXTO_KV_DIM)
-        return q, kv
+            q, kv = obs["q"], obs["kv"]
+        else:
+            # Flat fallback: [B, 920] -> q [B, 32], kv [B, 37, 24]
+            q = obs[..., :NEXTO_Q_DIM]
+            kv = obs[..., NEXTO_Q_DIM:].reshape(*obs.shape[:-1], NEXTO_KV_TOKENS, NEXTO_KV_DIM)
+        return q, kv[:, :3], kv[:, 3:NEXTO_KV_TOKENS, PAD_FIELDS]
 
     def _encode(self, obs: Mapping[str, torch.Tensor] | torch.Tensor) -> torch.Tensor:
-        q, kv = self._unpack_obs(obs)
+        q, toks, pad_toks = self._unpack_obs(obs)
         # Canonicalize slot 0 (Blue) and slot 1 (Orange) into (self, opp).
-        is_tok0_self = (kv[:, 0, 0] > 0.5).unsqueeze(-1)
-        self_tok = torch.where(is_tok0_self, kv[:, 0], kv[:, 1])
-        opp_tok = torch.where(is_tok0_self, kv[:, 1], kv[:, 0])
-        ball_tok = kv[:, 2]
-        pad_toks = kv[:, 3:NEXTO_KV_TOKENS, PAD_FIELDS]  # [B, 34, 5]
+        is_tok0_self = (toks[:, 0, 0] > 0.5).unsqueeze(-1)
+        self_tok = torch.where(is_tok0_self, toks[:, 0], toks[:, 1])
+        opp_tok = torch.where(is_tok0_self, toks[:, 1], toks[:, 0])
+        ball_tok = toks[:, 2]
         pad_toks = torch.where(is_tok0_self.unsqueeze(-1), pad_toks, pad_toks.flip(1))
 
         # Physics-aligned geometric interaction cues (all yaw-local, already scaled / 2300).

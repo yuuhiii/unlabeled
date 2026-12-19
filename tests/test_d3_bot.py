@@ -188,6 +188,21 @@ class StrikerNetTest(unittest.TestCase):
         torch.testing.assert_close(logits[0::2], logits[1::2], atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(value[0::2], value[1::2], atol=1e-4, rtol=1e-4)
 
+    def test_packed_kv_matches_full_obs(self):
+        import torch
+        from rl_arch import StrikerNet, pack_kv
+
+        torch.manual_seed(4)
+        net = StrikerNet().eval()
+        q, kv = torch.randn(32, 32), torch.randn(32, 37, 24)
+        kv[:16, 0, 0], kv[16:, 0, 0] = 1.0, 0.0  # both self-slot orders
+        with torch.no_grad():
+            full = net.forward_all({"q": q, "kv": kv})
+            packed = net.forward_all({"q": q, "kvp": pack_kv(kv)})
+        self.assertEqual(pack_kv(kv).shape[-1], 242)
+        torch.testing.assert_close(full[0], packed[0], atol=0, rtol=0)
+        torch.testing.assert_close(full[1], packed[1], atol=0, rtol=0)
+
     def test_fast_logp_entropy_match_categorical(self):
         import torch
         from torch.distributions import Categorical

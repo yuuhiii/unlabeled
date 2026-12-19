@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import functools
 import json
 import math
 import os
@@ -37,8 +38,10 @@ from python.rl_arch import (
     NEXTO_KV_DIM,
     NEXTO_KV_TOKENS,
     NEXTO_Q_DIM,
+    PACKED_KV_DIM,
     StrikerNet,
     build_action_table_90,
+    pack_kv,
 )
 from python.rl_trainer import RLTrainEnv, compute_gae, loss_mask, team_reward
 from python.rewards import STATE_OUTPUT, RewardStack
@@ -95,11 +98,21 @@ class CompiledPolicy:
     """Compiles the methods the trainer calls; ``torch.compile(model)`` only
     compiles ``forward()``, leaving ``act_and_value`` & co. in eager mode."""
 
-    def __init__(self, model: StrikerNet) -> None:
+    def __init__(self, model: StrikerNet, cudagraphs: bool = False) -> None:
         self._orig_mod = model
-        self.act_and_value = torch.compile(model.act_and_value)
+        self.cudagraphs = cudagraphs
+        hot = "reduce-overhead" if cudagraphs else None
+        self.act_and_value = torch.compile(model.act_and_value, mode=hot)
         self.value = torch.compile(model.value)
         self.evaluate_actions_and_value = torch.compile(model.evaluate_actions_and_value)
+        self._ppo_loss: Any = None
+
+    def ppo_loss(self, *args: Any, **kwargs: Any) -> tuple[torch.Tensor, ...]:
+        """Gather + cast + forward + PPO loss as one compiled (optionally graphed) region."""
+        if self._ppo_loss is None:
+            fn = functools.partial(ppo_minibatch_loss, self._orig_mod)
+            self._ppo_loss = torch.compile(fn, mode="reduce-overhead" if self.cudagraphs else None)
+        return self._ppo_loss(*args, **kwargs)
 
     def train(self, mode: bool = True) -> "CompiledPolicy":
         self._orig_mod.train(mode)
@@ -138,9 +151,7 @@ class RolloutStorage:
         u8 = {"dtype": torch.uint8, "device": device}
         obs = {"dtype": OBS_DTYPE, "device": device}
         self.q = torch.empty((t_steps, n_envs, 2, NEXTO_Q_DIM), **obs)
-        self.kv = torch.empty(
-            (t_steps, n_envs, 2, NEXTO_KV_TOKENS, NEXTO_KV_DIM), **obs
-        )
+        self.kvp = torch.empty((t_steps, n_envs, 2, PACKED_KV_DIM), **obs)
         self.actions = torch.empty((t_steps, n_envs, 2), dtype=torch.int64, device=device)
         self.logp = torch.empty((t_steps, n_envs, 2), **f32)
         self.values = torch.empty((t_steps, n_envs, 2), **f32)
@@ -158,6 +169,42 @@ def _seat_obs(obs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         "q": q.reshape(n * 2, NEXTO_Q_DIM).float(),
         "kv": kv.reshape(n * 2, NEXTO_KV_TOKENS, NEXTO_KV_DIM).float(),
     }
+
+
+def _packed_seat_obs(q: torch.Tensor, kvp: torch.Tensor) -> dict[str, torch.Tensor]:
+    n = q.shape[0]
+    return {"q": q.reshape(n * 2, NEXTO_Q_DIM).float(), "kvp": kvp.reshape(n * 2, PACKED_KV_DIM).float()}
+
+
+def ppo_minibatch_loss(
+    model: StrikerNet,
+    b_q: torch.Tensor,
+    b_kvp: torch.Tensor,
+    b_act: torch.Tensor,
+    b_logp: torch.Tensor,
+    b_adv: torch.Tensor,
+    b_ret: torch.Tensor,
+    idx: torch.Tensor,
+    clip_eps: float,
+    vf_coef: float,
+    ent_coef: float,
+    amp_dtype: torch.dtype | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Clipped PPO loss for one minibatch; returns ``(loss, pg, vf, entropy, approx_kl)``."""
+    mb_obs = {"q": b_q[idx].float(), "kvp": b_kvp[idx].float()}
+    mb_adv = b_adv[idx]
+    with torch.autocast("cuda", enabled=amp_dtype is not None, dtype=amp_dtype or torch.float32):
+        new_logp, entropy, new_val = model.evaluate_actions_and_value(mb_obs, b_act[idx])
+    log_ratio = new_logp.float() - b_logp[idx]
+    ratio = torch.exp(log_ratio)
+    surr1 = ratio * mb_adv
+    surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * mb_adv
+    pg_loss = -torch.min(surr1, surr2).mean()
+    vf_loss = F.mse_loss(new_val.float(), b_ret[idx])
+    ent_mean = entropy.float().mean()
+    loss = pg_loss + vf_coef * vf_loss - ent_coef * ent_mean
+    kl = ((ratio - 1.0) - log_ratio).mean()
+    return loss, pg_loss.detach(), vf_loss.detach(), ent_mean.detach(), kl.detach()
 
 
 def _rounded(obs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -178,14 +225,15 @@ def collect_rollout_fast(
     use_amp = amp_dtype is not None
     cur_obs = env.obs
 
+    graphed = getattr(model, "cudagraphs", False)
     for t in range(buf.t_steps):
         buf.q[t].copy_(cur_obs["q"])
-        buf.kv[t].copy_(cur_obs["kv"])
+        buf.kvp[t].copy_(pack_kv(cur_obs["kv"]))
 
+        if graphed:
+            torch.compiler.cudagraph_mark_step_begin()
         with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
-            actions, logp, values = model.act_and_value(
-                _seat_obs({"q": buf.q[t], "kv": buf.kv[t]})
-            )
+            actions, logp, values = model.act_and_value(_packed_seat_obs(buf.q[t], buf.kvp[t]))
 
         act_2d = actions.reshape(n, 2).contiguous()
         buf.actions[t].copy_(act_2d)
@@ -244,7 +292,7 @@ def ppo_update_fast(
     )
     batch = buf.t_steps * buf.n_envs * 2
     b_q = buf.q.reshape(batch, NEXTO_Q_DIM)
-    b_kv = buf.kv.reshape(batch, NEXTO_KV_TOKENS, NEXTO_KV_DIM)
+    b_kvp = buf.kvp.reshape(batch, PACKED_KV_DIM)
     b_act = buf.actions.reshape(batch)
     b_logp = buf.logp.reshape(batch)
     b_adv = advantages.reshape(batch)
@@ -252,49 +300,32 @@ def ppo_update_fast(
     b_adv = (b_adv - b_adv.mean()) / (b_adv.std(unbiased=False) + 1e-8)
 
     model.train()
-    use_amp = amp_dtype is not None
-    pg_losses: list[torch.Tensor] = []
-    vf_losses: list[torch.Tensor] = []
-    entropies: list[torch.Tensor] = []
-    approx_kls: list[torch.Tensor] = []
+    fused = getattr(model, "ppo_loss", None)
+    graphed = getattr(model, "cudagraphs", False)
+    stats: list[torch.Tensor] = []
+    params = list(model.parameters())
 
     for _ in range(epochs):
         perm = torch.randperm(batch, device=b_logp.device)
         for start in range(0, batch, minibatch_size):
             idx = perm[start : start + minibatch_size]
-            mb_obs = {"q": b_q[idx].float(), "kv": b_kv[idx].float()}
-            mb_act = b_act[idx]
-            mb_old_logp = b_logp[idx]
-            mb_adv = b_adv[idx]
-            mb_ret = b_ret[idx]
-
-            with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
-                new_logp, entropy, new_val = model.evaluate_actions_and_value(mb_obs, mb_act)
-                log_ratio = new_logp - mb_old_logp
-                ratio = torch.exp(log_ratio)
-                surr1 = ratio * mb_adv
-                surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * mb_adv
-                pg_loss = -torch.min(surr1, surr2).mean()
-                vf_loss = F.mse_loss(new_val, mb_ret)
-                ent_mean = entropy.mean()
-                loss = pg_loss + vf_coef * vf_loss - ent_coef * ent_mean
-
+            args = (b_q, b_kvp, b_act, b_logp, b_adv, b_ret, idx, clip_eps, vf_coef, ent_coef, amp_dtype)
+            if graphed:
+                torch.compiler.cudagraph_mark_step_begin()
+            if fused is not None:
+                loss, pg, vf, ent, kl = fused(*args)
+            else:
+                loss, pg, vf, ent, kl = ppo_minibatch_loss(model, *args)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            nn.utils.clip_grad_norm_(params, grad_clip)
             optimizer.step()
+            # Graphed outputs are overwritten by the next replay: keep a copy.
+            stats.append(torch.stack((pg, vf, ent, kl)).clone())
 
-            pg_losses.append(pg_loss.detach())
-            vf_losses.append(vf_loss.detach())
-            entropies.append(ent_mean.detach())
-            approx_kls.append(((ratio - 1.0) - log_ratio).mean().detach())
+    pg_m, vf_m, ent_m, kl_m = torch.stack(stats).mean(dim=0).tolist()
+    return pg_m, vf_m, ent_m, kl_m
 
-    return (
-        torch.stack(pg_losses).mean().item(),
-        torch.stack(vf_losses).mean().item(),
-        torch.stack(entropies).mean().item(),
-        torch.stack(approx_kls).mean().item(),
-    )
 
 
 @torch.no_grad()
@@ -474,6 +505,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--device-index", type=int, default=0)
     p.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--cudagraphs", action=argparse.BooleanOptionalAction, default=True,
+                   help="CUDA-graph the rollout policy step and the PPO loss (needs --compile)")
     p.add_argument("--checkpoint-dir", default="checkpoints/d3_1v1")
     p.add_argument("--resume", default=None, help="Path to .pt checkpoint to resume from (or 'auto')")
     p.add_argument("--eval-interval", type=int, default=25)
@@ -550,7 +583,9 @@ def main(argv: list[str] | None = None) -> None:
         d_pad=args.d_pad,
         n_blocks=args.n_blocks,
     ).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, eps=1e-5, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=args.lr, eps=1e-5, weight_decay=1e-4, fused=device.type == "cuda"
+    )
 
     start_update = 1
     total_agent_steps = 0
@@ -573,7 +608,7 @@ def main(argv: list[str] | None = None) -> None:
         prev_snapshot = copy.deepcopy(model).eval()
         print(f"[resume] loaded {resume_path} at update={start_update - 1}, steps={total_agent_steps:,}")
 
-    train_model: Any = CompiledPolicy(model) if args.compile else model
+    train_model: Any = CompiledPolicy(model, cudagraphs=args.cudagraphs) if args.compile else model
     schedule = build_d3_schedule(args.updates)
     py_rewards: PyRewards | None = None
     reward_terms: dict[str, float] = {}
