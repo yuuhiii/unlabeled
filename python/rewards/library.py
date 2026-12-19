@@ -141,6 +141,19 @@ def kickoff_first_touch(ctx: RewardContext) -> torch.Tensor:
     return _f(was_kickoff & ctx.touched)
 
 
+@reward("kickoff_outcome")
+def kickoff_outcome(ctx: RewardContext) -> torch.Tensor:
+    """On the step the kickoff ball first moves: its speed toward the opponent half.
+
+    Both seats get it in their own mirrored frame, so it is zero-sum by
+    construction: winning the 50/50 forward pays one car exactly what it costs the
+    other. Rewards a *good* kickoff (speedflip + hard touch), not just arriving.
+    """
+    was_kickoff = (ctx.prev.ball_pos[..., :2].abs().amax(-1) < 1.0) & (_norm(ctx.prev.ball_vel) < 1.0)
+    moved = _norm(ctx.cur.ball_vel) > 1.0
+    return _f(was_kickoff & moved) * (ctx.cur.ball_vel[..., 1] / BALL_MAX_SPEED)
+
+
 # ---------------------------------------------------------------- movement
 @reward("velocity_player_to_ball")
 def velocity_player_to_ball(ctx: RewardContext) -> torch.Tensor:

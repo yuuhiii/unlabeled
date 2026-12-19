@@ -145,6 +145,15 @@ class StackTest(unittest.TestCase):
         r = s(ctx(blank(8), blank(8) + torch.randn(8, 2, STATE_DIM)))
         self.assertTrue(bool(torch.isfinite(r).all()))
 
+    def test_kickoff_outcome_is_zero_sum(self):
+        prev, cur = blank(4), blank(4)
+        cur[..., 3:6] = torch.randn(4, 1, 3) * 1000          # same world ball velocity ...
+        cur[:, 1, 3:5] = -cur[:, 1, 3:5]                     # ... seen mirrored by the other seat
+        c = RewardContext(prev, cur, torch.zeros(4), torch.zeros(4, dtype=torch.bool))
+        k = REWARDS["kickoff_outcome"](c)
+        torch.testing.assert_close(k[:, 0], -k[:, 1])
+        self.assertTrue(bool((k.abs() > 0).all()))
+
     def test_goal_aggressive_and_aerial_touch(self):
         prev, cur = blank(2), blank(2)
         c = RewardContext(prev, cur, torch.tensor([1, 0]), torch.zeros(2, dtype=torch.bool))

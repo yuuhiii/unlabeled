@@ -102,6 +102,25 @@ weight = 0.0
 reward = "flip_reset"
 weight = 0.0
 
+# ---- kickoffs (active in every stage; stages don't override these) ----------
+# A speedflip is never rewarded directly (that gets farmed into constant flipping);
+# it is the fastest way to win these, so it is what the bot should discover.
+[[term]]
+label = "kickoff_speed"            # ~38 steps per kickoff -> <= ~1.9 per kickoff
+reward = "speed_toward_ball"
+weight = 0.05
+wrap = [{ op = "when", cond = "kickoff" }]
+
+[[term]]
+label = "kickoff_win"              # +2 first touch, -2 if the opponent gets it
+reward = "kickoff_first_touch"
+weight = 2.0
+wrap = [{ op = "zero_sum" }]
+
+[[term]]
+reward = "kickoff_outcome"         # ball sent toward their half, zero-sum
+weight = 3.0
+
 [[term]]
 label = "dribble_attack"
 reward = "dribble"
