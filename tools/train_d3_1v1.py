@@ -147,16 +147,21 @@ def collect_rollout_fast(
         buf.truncated[t].copy_(out.truncated)
 
         cur_obs = out.obs
-        with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
-            v_next = model.value(_seat_obs(cur_obs)).reshape(n, 2)
-            if env.collect_final_obs:
+        # V(terminal_obs) only matters for truncated rows, which are rare;
+        # one host sync per step is far cheaper than a full extra forward.
+        buf.next_values[t].zero_()
+        if env.collect_final_obs and bool(out.truncated.any()):
+            with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
                 v_term = model.value(_seat_obs(env.terminal_obs)).reshape(n, 2)
-                bootstrap = torch.where(
-                    out.truncated.bool().unsqueeze(-1), v_term, v_next
-                )
-            else:
-                bootstrap = v_next
-        buf.next_values[t].copy_(bootstrap)
+            buf.next_values[t].copy_(v_term)
+
+    # Bootstrap from the next step's value (already computed by act_and_value),
+    # except truncated rows, which keep V(terminal_obs) from above.
+    with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
+        v_last = model.value(_seat_obs(cur_obs)).reshape(n, 2)
+    shifted = torch.cat((buf.values[1:], v_last.float().unsqueeze(0)), dim=0)
+    trunc = buf.truncated.bool().unsqueeze(-1) & env.collect_final_obs
+    buf.next_values.copy_(torch.where(trunc, buf.next_values, shifted))
 
 
 def ppo_update_fast(
