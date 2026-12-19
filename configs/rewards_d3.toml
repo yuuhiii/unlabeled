@@ -23,6 +23,10 @@ gate_patience = 3   # consecutive evals above threshold before a gate opens
 # flipping every step for the whole ~200-step horizon would cost ~4 vs 25 for a goal.
 action_smoothness = { steer = 0.01, pitch = 0.005, yaw = 0.005, roll = 0.005 }
 
+# Temporary discovery bonus for handbrake turns toward the ball (signed, so circling nets
+# ~0). A 90-degree slide toward the ball pays ~0.26; fades to zero over updates 1150-1350.
+powerslide_bonus = { weight = 0.05, fade_start = 1150, fade_end = 1350 }
+
 [[gate]]
 stage = "score"
 metric = "touches_per_min"   # eval: ball touches per arena-minute by the learner
@@ -173,7 +177,8 @@ touch_under_pressure = 0.5
 air_dribble = 0.03
 dribble_attack = 0.03
 flip_reset = 3.0
-speed_toward_ball = 0.01
+# Pays for closing on the ball fast (sharp turns, powerslides): <= ~6 over the horizon vs 25 a goal.
+speed_toward_ball = 0.03
 in_air = 0.0
 # Boost: grab more and keep the tank topped up, but don't pay for hoarding it.
 # Empty tank for 5 s costs ~0.75; a big pad from empty pays 2.0; a goal pays 25.

@@ -49,6 +49,7 @@ from python.rl_arch import (
 from python.rl_trainer import RLTrainEnv, compute_gae, loss_mask, team_reward
 from python.nexto_opponent import NextoOpponent
 from python.action_smoothness import ActionSmoothness
+from python.powerslide_bonus import PowerslideBonus
 from python.train_tools import OpponentPool, ReturnNormalizer, RunLogger, StageController
 from python.rewards import STATE_OUTPUT, RewardStack
 
@@ -254,6 +255,7 @@ def collect_rollout_fast(
     opponents: list[tuple[int, int, Any]] | None = None,
     reward_scale: float = 1.0,
     smoothness: Any = None,
+    slide: Any = None,
 ) -> None:
     """Collect rollout in a single actor-critic pass per step (zero host syncs)."""
     model.eval()
@@ -284,8 +286,11 @@ def collect_rollout_fast(
         buf.logp[t].copy_(logp.reshape(n, 2))
         buf.values[t].copy_(values.reshape(n, 2))
 
+        prev_state = cur_obs["state"] if slide is not None else None
         out = env.step(act_2d)
         buf.rewards[t].copy_(out.rewards)
+        if prev_state is not None:
+            buf.rewards[t].add_(slide.bonus(act_2d, prev_state, out.obs["state"], out.done))
         if py_rewards is not None:
             buf.rewards[t].add_(py_rewards(out, env))
         if smoothness is not None:
@@ -797,6 +802,9 @@ def main(argv: list[str] | None = None) -> None:
     smoothness = ActionSmoothness.from_config(stage_cfg, full_table)
     if smoothness is not None:
         print(f"[smoothness] action-change penalty {stage_cfg['action_smoothness']}")
+    slide = PowerslideBonus.from_config(stage_cfg, full_table)
+    if slide is not None:
+        print(f"[slide] powerslide bonus {stage_cfg['powerslide_bonus']}")
     stages = StageController.from_config(stage_cfg)
     if "stage_ctl" in resumed_extra:
         stages.load_state_dict(resumed_extra["stage_ctl"])
@@ -865,8 +873,10 @@ def main(argv: list[str] | None = None) -> None:
             opp_model = snap.model if snap is not None else (prev_snapshot or getattr(train_model, "_orig_mod", train_model))
             lo = n_nexto + n_qm
             opponents.append((lo, lo + n_pool, SnapshotActor(opp_model, amp_dtype)))
+        if slide is not None:
+            slide.set_update(update)
         collect_rollout_fast(env, train_model, buf, amp_dtype, py_rewards, opponents, args.reward_scale,
-                             smoothness)
+                             smoothness, slide)
         raw_rew_mean = buf.rewards.mean().item()
         if normalizer is not None:
             normalizer.normalize_(buf.rewards, buf.terminated.bool() | buf.truncated.bool())
@@ -898,6 +908,7 @@ def main(argv: list[str] | None = None) -> None:
         rew_mean = raw_rew_mean
         live_frac = loss_mask(buf.terminated, buf.truncated).mean().item()
         steer_change = smoothness.pop_mean_steer_change() if smoothness is not None else None
+        slide_bonus = slide.pop_mean() if slide is not None else None
         # Blue is always the learner: how often it holds handbrake / boost this rollout.
         blue_ctl = full_table[buf.actions[:, :, 0].long()]
         handbrake_pct, boost_pct = (100.0 * blue_ctl[..., [7, 6]].mean((0, 1))).tolist()
@@ -915,6 +926,7 @@ def main(argv: list[str] | None = None) -> None:
                 + (f" ret_std={normalizer.std.item():.3f}" if normalizer is not None else "")
                 + f" stage={stages.stage_name} elo={pool.learner_elo:.0f}"
                 + (f" steer_chg={steer_change:.3f}" if steer_change is not None else "")
+                + (f" slide={slide_bonus:+.5f}" if slide_bonus is not None else "")
                 + f" hb={handbrake_pct:.1f}% boost={boost_pct:.0f}%"
                 + "".join(f" live_vs_{k}={100 * live_goals[f'live_share_vs_{k}']:.0f}%"
                           for k in ("nexto", "qm") if f"live_share_vs_{k}" in live_goals)
@@ -929,7 +941,7 @@ def main(argv: list[str] | None = None) -> None:
                 live_frac=live_frac, episodes_ended=stats.get("terminated", 0),
                 ret_std=normalizer.std.item() if normalizer is not None else None,
                 lr=optimizer.param_groups[0]["lr"], stage=stages.stage_name, elo=pool.learner_elo,
-                reward_terms=reward_terms, steer_change=steer_change,
+                reward_terms=reward_terms, steer_change=steer_change, slide_bonus=slide_bonus,
                 handbrake_pct=handbrake_pct, boost_pct=boost_pct, **live_goals,
             )
 
