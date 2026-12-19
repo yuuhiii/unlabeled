@@ -131,10 +131,13 @@ def main() -> None:
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--minibatch-size", type=int, default=32768)
     p.add_argument("--updates", type=int, default=3)
+    p.add_argument("--d-model", type=int, default=256)
+    p.add_argument("--d-pad", type=int, default=96)
+    p.add_argument("--n-blocks", type=int, default=1)
     args = p.parse_args()
 
     env = td.RLTrainEnv.from_profile(td.build_d3_profile(soccar_dir=args.soccar, count=args.count))
-    raw = td.StrikerNet().cuda()
+    raw = td.StrikerNet(d_model=args.d_model, d_pad=args.d_pad, n_blocks=args.n_blocks).cuda()
     model = td.CompiledPolicy(raw)
     opt = torch.optim.AdamW(raw.parameters(), lr=3e-4, eps=1e-5, weight_decay=1e-4, fused=True)
     buf = td.RolloutStorage(args.rollout_steps, env.count, torch.device("cuda"))
@@ -157,7 +160,7 @@ def main() -> None:
     wall = wall0.elapsed_time(wall1) / args.updates
     samples = args.rollout_steps * env.count * 2
     rows = sorted(((k, v / args.updates) for k, v in tm.ms.items()), key=lambda kv: -kv[1])
-    print(f"N={env.count} T={args.rollout_steps} samples/update={samples:,} "
+    print(f"net {args.d_model}x{args.n_blocks} N={env.count} T={args.rollout_steps} samples/update={samples:,} "
           f"wall {wall:.0f} ms/update -> {samples / wall / 1e3:.2f}M agent-steps/s")
     print(f"| phase | ms/update | % of update | ns/agent-step |\n|---|---|---|---|")
     for k, v in rows:
