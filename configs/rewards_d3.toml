@@ -16,13 +16,15 @@ imports = []
 device_rewards = false   # the Python stack replaces the profile's GPU-native terms
 
 # ---- outcome (dominant) ----------------------------------------------------
+# Scoring is by far the biggest reward (user request: "very large"); train with
+# --reward-scale ~0.2 so value targets stay well-conditioned at this magnitude.
 [[term]]
 reward = "goal"
-weight = 20.0
+weight = 60.0
 
 [[term]]
 reward = "goal_speed"
-weight = 4.0
+weight = 8.0
 
 [[term]]
 reward = "shot"
@@ -98,12 +100,12 @@ weight = 0.3
 
 # ---- curriculum (stage names come from python/d3_dribble_profile.py) ------
 [stage.stage1_dribble_and_defense]
-goal = 25.0
+goal = 70.0
 air_touch = 0.8
 speed_toward_ball = 0.01
 
 [stage.stage2_diamond3_1v1_match]
-goal = 30.0
+goal = 80.0
 air_touch = 0.6
 touch = 0.05
 speed_toward_ball = 0.006

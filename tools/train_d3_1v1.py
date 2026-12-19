@@ -45,6 +45,7 @@ from python.rl_arch import (
     pack_kv,
 )
 from python.rl_trainer import RLTrainEnv, compute_gae, loss_mask, team_reward
+from python.nexto_opponent import NextoOpponent
 from python.rewards import STATE_OUTPUT, RewardStack
 
 
@@ -160,6 +161,18 @@ class RolloutStorage:
         self.next_values = torch.empty((t_steps, n_envs, 2), **f32)
         self.terminated = torch.empty((t_steps, n_envs), **u8)
         self.truncated = torch.empty((t_steps, n_envs), **u8)
+        self.valid_idx: torch.Tensor | None = None
+
+    def exclude_orange(self, n_arenas: int) -> None:
+        """Drop orange samples of arenas ``[0, n_arenas)`` (opponent-controlled) from training."""
+        if n_arenas <= 0:
+            self.valid_idx = None
+            return
+        dev = self.actions.device
+        idx = torch.arange(self.t_steps * self.n_envs * 2, device=dev).view(self.t_steps, self.n_envs, 2)
+        keep = torch.ones_like(idx, dtype=torch.bool)
+        keep[:, :n_arenas, 1] = False
+        self.valid_idx = idx[keep]
 
 
 def _seat_obs(obs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -219,6 +232,9 @@ def collect_rollout_fast(
     buf: RolloutStorage,
     amp_dtype: torch.dtype | None,
     py_rewards: PyRewards | None = None,
+    nexto: NextoOpponent | None = None,
+    n_nexto: int = 0,
+    reward_scale: float = 1.0,
 ) -> None:
     """Collect rollout in a single actor-critic pass per step (zero host syncs)."""
     model.eval()
@@ -237,6 +253,8 @@ def collect_rollout_fast(
             actions, logp, values = model.act_and_value(_packed_seat_obs(buf.q[t], buf.kvp[t]))
 
         act_2d = actions.reshape(n, 2).contiguous()
+        if nexto is not None and n_nexto > 0:
+            act_2d[:n_nexto, 1] = nexto.act(cur_obs["q"][:n_nexto, 1], cur_obs["kv"][:n_nexto, 1])
         buf.actions[t].copy_(act_2d)
         buf.logp[t].copy_(logp.reshape(n, 2))
         buf.values[t].copy_(values.reshape(n, 2))
@@ -245,6 +263,8 @@ def collect_rollout_fast(
         buf.rewards[t].copy_(out.rewards)
         if py_rewards is not None:
             buf.rewards[t].add_(py_rewards(out, env))
+        if reward_scale != 1.0:
+            buf.rewards[t].mul_(reward_scale)
         buf.terminated[t].copy_(out.terminated)
         buf.truncated[t].copy_(out.truncated)
 
@@ -298,7 +318,10 @@ def ppo_update_fast(
     b_logp = buf.logp.reshape(batch)
     b_adv = advantages.reshape(batch)
     b_ret = returns.reshape(batch)
-    b_adv = (b_adv - b_adv.mean()) / (b_adv.std(unbiased=False) + 1e-8)
+    valid = buf.valid_idx
+    ref = b_adv if valid is None else b_adv[valid]
+    b_adv = (b_adv - ref.mean()) / (ref.std(unbiased=False) + 1e-8)
+    n_samples = batch if valid is None else int(valid.numel())
 
     model.train()
     fused = getattr(model, "ppo_loss", None)
@@ -307,8 +330,10 @@ def ppo_update_fast(
     params = list(model.parameters())
 
     for _ in range(epochs):
-        perm = torch.randperm(batch, device=b_logp.device)
-        for start in range(0, batch, minibatch_size):
+        perm = torch.randperm(n_samples, device=b_logp.device)
+        if valid is not None:
+            perm = valid[perm]
+        for start in range(0, n_samples - minibatch_size + 1, minibatch_size):
             idx = perm[start : start + minibatch_size]
             args = (b_q, b_kvp, b_act, b_logp, b_adv, b_ret, idx, clip_eps, vf_coef, ent_coef, amp_dtype)
             if graphed:
@@ -517,6 +542,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--log-interval", type=int, default=5)
     p.add_argument("--rewards", default=None,
                    help="TOML reward config for the Python reward stack (adds a state obs output)")
+    p.add_argument("--nexto", default=None, help="Path to Nexto's nexto-model.pt to train/eval against")
+    p.add_argument("--nexto-frac", type=float, default=0.5, help="Share of arenas where Nexto drives orange")
+    p.add_argument("--eval-steps", type=int, default=450, help="Decision steps per eval (450 = 30 s)")
+    p.add_argument("--reward-scale", type=float, default=1.0, help="Multiply all rewards (keeps value targets sane)")
     p.add_argument("--max-minutes", type=float, default=0.0, help="Graceful stop after N minutes (0=off)")
     return p.parse_args(argv)
 
@@ -623,6 +652,13 @@ def main(argv: list[str] | None = None) -> None:
         print(f"[rewards] {len(stack.terms)} python terms from {args.rewards} "
               f"device_rewards={stack.device_rewards}")
     buf = RolloutStorage(args.rollout_steps, env.count, device)
+    nexto: NextoOpponent | None = None
+    n_nexto = 0
+    if args.nexto:
+        nexto = NextoOpponent(args.nexto, device)
+        n_nexto = int(round(env.count * args.nexto_frac))
+        buf.exclude_orange(n_nexto)
+        print(f"[nexto] Nexto drives orange in {n_nexto}/{env.count} arenas; those seats are not trained")
 
     n_params = sum(p.numel() for p in model.parameters())
     print(
@@ -654,7 +690,7 @@ def main(argv: list[str] | None = None) -> None:
         t0 = time.perf_counter()
         if py_rewards is not None and not py_rewards.stack.device_rewards:
             env.set_reward_weights([0.0] * len(REWARD_TERM_NAMES))
-        collect_rollout_fast(env, train_model, buf, amp_dtype, py_rewards)
+        collect_rollout_fast(env, train_model, buf, amp_dtype, py_rewards, nexto, n_nexto, args.reward_scale)
         torch.cuda.synchronize()
         t_roll = time.perf_counter()
 
@@ -702,11 +738,17 @@ def main(argv: list[str] | None = None) -> None:
         if do_eval:
             raw_m = getattr(train_model, "_orig_mod", train_model)
             last_eval = evaluate_policy(
-                eval_env, raw_m, prev_snapshot, steps=120, amp_dtype=amp_dtype
+                eval_env, raw_m, prev_snapshot, steps=args.eval_steps, amp_dtype=amp_dtype
             )
+            if nexto is not None:
+                ev_n = evaluate_policy(eval_env, raw_m, nexto, steps=args.eval_steps, amp_dtype=amp_dtype)
+                last_eval["win_rate_vs_nexto"] = ev_n["win_rate_vs_prev"]
+                last_eval["goals_for_vs_nexto"] = ev_n["blue_goals"]
+                last_eval["goals_against_vs_nexto"] = ev_n["orange_goals"]
             # Composite D3 quality score for best.pt selection
             score = (
-                2.0 * last_eval["win_rate_vs_prev"]
+                6.0 * last_eval.get("win_rate_vs_nexto", 0.0)
+                + 2.0 * last_eval["win_rate_vs_prev"]
                 + 0.3 * last_eval["goals_per_min"]
                 + 0.2 * last_eval["ground_dribble_pct"]
                 + 0.3 * last_eval["air_dribble_pct"]
@@ -724,7 +766,10 @@ def main(argv: list[str] | None = None) -> None:
                 f"a_touch/m={last_eval['air_touches_per_min']:.2f} "
                 f"saves/m={last_eval['saves_per_min']:.2f} "
                 f"goal_side={last_eval['goal_side_pct']:.1f}% "
-                f"{'(NEW BEST)' if is_best else ''}"
+                + (f"vs_nexto={100 * last_eval['win_rate_vs_nexto']:.0f}% "
+                   f"({last_eval['goals_for_vs_nexto']:.0f}-{last_eval['goals_against_vs_nexto']:.0f}) "
+                   if "win_rate_vs_nexto" in last_eval else "")
+                + f"{'(NEW BEST)' if is_best else ''}"
             )
             with open(metrics_path, "a", encoding="utf-8") as fh:
                 fh.write(

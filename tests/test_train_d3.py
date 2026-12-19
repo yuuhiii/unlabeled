@@ -75,5 +75,33 @@ class RolloutBootstrapTest(unittest.TestCase):
         self.assertEqual(int(buf.truncated.sum()), 3)
 
 
+
+class OpponentMaskTest(unittest.TestCase):
+    def test_exclude_orange_drops_only_opponent_seats(self):
+        buf = td.RolloutStorage(3, 4, torch.device("cpu"))
+        buf.exclude_orange(2)
+        keep = torch.zeros(3 * 4 * 2, dtype=torch.bool)
+        keep[buf.valid_idx] = True
+        keep = keep.view(3, 4, 2)
+        self.assertFalse(bool(keep[:, :2, 1].any()))
+        self.assertTrue(bool(keep[:, :2, 0].all()) and bool(keep[:, 2:, :].all()))
+        self.assertEqual(int(buf.valid_idx.numel()), 3 * (4 * 2 - 2))
+
+    def test_ppo_update_trains_on_valid_samples_only(self):
+        torch.manual_seed(0)
+        buf = td.RolloutStorage(4, 8, torch.device("cpu"))
+        for name in ("q", "kvp", "logp", "values", "rewards", "next_values"):
+            getattr(buf, name).normal_()
+        buf.actions.random_(0, 90)
+        buf.terminated.zero_()
+        buf.truncated.zero_()
+        buf.exclude_orange(4)
+        model = td.StrikerNet()
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        stats = td.ppo_update_fast(model, opt, buf, epochs=1, minibatch_size=16, gamma=0.99, lam=0.95,
+                                   clip_eps=0.2, vf_coef=0.5, ent_coef=0.01, grad_clip=0.5, amp_dtype=None)
+        self.assertTrue(all(torch.isfinite(torch.tensor(stats))))
+
+
 if __name__ == "__main__":
     unittest.main()
