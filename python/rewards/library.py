@@ -292,6 +292,29 @@ def shadow(ctx: RewardContext) -> torch.Tensor:
     return _f(defending & (ctx.cur.car.pos[..., 1] < ctx.cur.ball_pos[..., 1])) * face_ball(ctx).clamp_min(0)
 
 
+def _opponent_aerial_threat(ctx: RewardContext, height: float, third_y: float) -> torch.Tensor:
+    """Ball high in our defensive third and the opponent nearer to it: they'll go up for it."""
+    ball = ctx.cur.ball_pos
+    return (ball[..., 2] > height) & (ball[..., 1] < third_y) & (ctx.opp_dist_to_ball < ctx.dist_to_ball)
+
+
+@reward("back_post")
+def back_post(ctx: RewardContext, height: float = 300.0, third_y: float = -1700.0,
+              post_x: float = 700.0, line_y: float = -4900.0, reach: float = 3000.0) -> torch.Tensor:
+    """Opponent about to aerial in front of our net: be at the back post, not under the ball.
+
+    The back post is the post away from the ball's side, just off the goal line: from there
+    the car covers the shot that follows the aerial. 1 at the post, 0 beyond ``reach``;
+    0 whenever there is no aerial threat. Meant as a potential (pays for moving closer, takes
+    it back for moving away), so driving loops can't farm it.
+    """
+    threat = _opponent_aerial_threat(ctx, height, third_y)
+    side = torch.where(ctx.cur.ball_pos[..., 0] >= 0, -1.0, 1.0)
+    post = torch.stack([side * post_x, torch.full_like(side, line_y)], dim=-1)
+    dist = _norm(ctx.cur.car.pos[..., :2] - post)
+    return (1.0 - dist / reach).clamp(0, 1) * threat
+
+
 @reward("possession")
 def possession(ctx: RewardContext) -> torch.Tensor:
     return _f(ctx.has_possession)
@@ -401,6 +424,11 @@ def c_near_ball(ctx: RewardContext, radius: float = 500.0) -> torch.Tensor:
 @condition("opponent_near_ball")
 def c_opp_near_ball(ctx: RewardContext, radius: float = 800.0) -> torch.Tensor:
     return ctx.opp_dist_to_ball < radius
+
+
+@condition("opponent_aerial_threat")
+def c_opponent_aerial_threat(ctx: RewardContext, height: float = 300.0, third_y: float = -1700.0) -> torch.Tensor:
+    return _opponent_aerial_threat(ctx, height, third_y)
 
 
 @condition("boosting")

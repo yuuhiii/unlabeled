@@ -173,6 +173,36 @@ class StackTest(unittest.TestCase):
         self.assertLess(float(s.weights[s.labels.index("low_boost")]), 0.0)
         self.assertEqual(float(s.weights[s.labels.index("save_boost")]), 0.0)
 
+    def test_back_post_only_when_the_opponent_is_about_to_aerial_in_front_of_our_net(self):
+        def scene(car_xy, ball=(500.0, -3500.0, 800.0), opp_xy=(400.0, -2800.0)):
+            s = blank()
+            s[0, 0, 0:3] = torch.tensor(ball)
+            s[0, 0, SELF_OFFSET:SELF_OFFSET + 2] = torch.tensor(car_xy)
+            s[0, 0, OPP_OFFSET:OPP_OFFSET + 2] = torch.tensor(opp_xy)
+            return REWARDS["back_post"](ctx(blank(), s))[0, 0].item()
+        at_post, under_ball = scene((-700.0, -4900.0)), scene((450.0, -3400.0))
+        self.assertAlmostEqual(at_post, 1.0, places=4)          # ball on +x: back post is -x
+        self.assertLess(under_ball, 0.5)
+        self.assertEqual(scene((-700.0, -4900.0), ball=(500.0, -3500.0, 120.0)), 0.0)  # ball low
+        self.assertEqual(scene((-700.0, -4900.0), ball=(500.0, 1000.0, 800.0)), 0.0)   # their half
+        self.assertEqual(scene((-700.0, -4900.0), opp_xy=(400.0, 3000.0)), 0.0)       # we're nearer
+
+    def test_outplay_stops_paying_the_race_under_a_threatened_high_ball(self):
+        s = RewardStack.from_toml(ROOT / "configs" / "rewards_d3.toml")
+        s.set_stage("score")
+        s.set_stage("outplay")
+        self.assertGreater(float(s.weights[s.labels.index("back_post")]), 0.0)
+        prev, cur = blank(), blank()
+        for st in (prev, cur):
+            st[0, 0, 0:3] = torch.tensor([500.0, -3500.0, 800.0])
+            st[0, 0, OPP_OFFSET:OPP_OFFSET + 2] = torch.tensor([400.0, -2800.0])
+            st[0, 0, SELF_OFFSET:SELF_OFFSET + 2] = torch.tensor([300.0, -1500.0])
+        cur[0, 0, SELF_OFFSET + 3:SELF_OFFSET + 5] = torch.tensor([200.0, -2000.0])  # racing at the ball
+        k = s.labels.index("speed_toward_ball")
+        self.assertEqual(s.raw_values(ctx(prev, cur))[k, 0, 0].item(), 0.0)
+        cur[0, 0, OPP_OFFSET:OPP_OFFSET + 2] = torch.tensor([400.0, 3000.0])  # no threat: race pays
+        self.assertGreater(s.raw_values(ctx(prev, cur))[k, 0, 0].item(), 0.0)
+
     def test_kickoff_outcome_is_zero_sum(self):
         prev, cur = blank(4), blank(4)
         cur[..., 3:6] = torch.randn(4, 1, 3) * 1000          # same world ball velocity ...

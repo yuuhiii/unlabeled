@@ -24,8 +24,8 @@ gate_patience = 3   # consecutive evals above threshold before a gate opens
 action_smoothness = { steer = 0.01, pitch = 0.005, yaw = 0.005, roll = 0.005 }
 
 # Temporary discovery bonus for handbrake turns toward the ball (signed, so circling nets
-# ~0). A 90-degree slide toward the ball pays ~0.26; fades to zero over updates 1150-1350.
-powerslide_bonus = { weight = 0.05, fade_start = 1150, fade_end = 1350 }
+# ~0). A 90-degree slide toward the ball pays ~0.26; fades to zero over updates 1400-1600.
+powerslide_bonus = { weight = 0.05, fade_start = 1400, fade_end = 1600 }
 
 [[gate]]
 stage = "score"
@@ -47,6 +47,14 @@ weight = 5.0
 [[term]]
 reward = "speed_toward_ball"
 weight = 0.5
+# Not while the opponent is about to aerial in front of our net: racing under the ball
+# there just gets it beaten; back_post pays for covering the shot instead.
+wrap = [{ op = "unless", cond = "opponent_aerial_threat" }]
+
+[[term]]
+reward = "back_post"            # potential: moving to the back post pays, leaving it costs
+weight = 0.0
+potential = 0.995
 
 [[term]]
 reward = "face_ball"
@@ -179,6 +187,8 @@ dribble_attack = 0.03
 flip_reset = 3.0
 # Pays for closing on the ball fast (sharp turns, powerslides): <= ~6 over the horizon vs 25 a goal.
 speed_toward_ball = 0.03
+# Opponent going up for a high ball in front of our net: rotate back post (potential, <= 1 total).
+back_post = 1.0
 in_air = 0.0
 # Boost: grab more and keep the tank topped up, but don't pay for hoarding it.
 # Empty tank for 5 s costs ~0.75; a big pad from empty pays 2.0; a goal pays 25.
