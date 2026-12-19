@@ -533,7 +533,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--soccar", default="collision_meshes/soccar")
     p.add_argument("--count", type=int, default=32768, help="Parallel training arenas N")
     p.add_argument("--eval-count", type=int, default=256, help="Parallel eval arenas")
-    p.add_argument("--rollout-steps", type=int, default=32)
+    p.add_argument("--rollout-steps", type=int, default=None, help="Steps per arena per update (32; 64 with --high-vram)")
     p.add_argument("--updates", type=int, default=600)
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--minibatch-size", type=int, default=32768)
@@ -554,7 +554,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Divide rewards by the running std of discounted returns")
     p.add_argument("--pool-frac", type=float, default=0.2, help="Share of arenas vs a past snapshot")
     p.add_argument("--pool-every", type=int, default=50, help="Add a snapshot to the pool every N updates")
-    p.add_argument("--pool-size", type=int, default=8)
+    p.add_argument("--pool-size", type=int, default=None, help="Past snapshots kept (8; 32 with --high-vram)")
+    p.add_argument("--high-vram", action="store_true",
+                   help="Spend idle VRAM where it costs ~no compute: 64-step rollouts (~1.2 GB more "
+                        "buffers at N=32k, longer GAE context) and a 32-snapshot opponent pool (~5 MB each)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device-index", type=int, default=0)
     p.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
@@ -575,7 +578,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--eval-steps", type=int, default=450, help="Decision steps per eval (450 = 30 s)")
     p.add_argument("--reward-scale", type=float, default=1.0, help="Multiply all rewards (keeps value targets sane)")
     p.add_argument("--max-minutes", type=float, default=0.0, help="Graceful stop after N minutes (0=off)")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    # Explicit values win; otherwise the flag picks the high-VRAM preset, nyaa~
+    if args.rollout_steps is None:
+        args.rollout_steps = 64 if args.high_vram else 32
+    if args.pool_size is None:
+        args.pool_size = 32 if args.high_vram else 8
+    return args
 
 
 def main(argv: list[str] | None = None) -> None:

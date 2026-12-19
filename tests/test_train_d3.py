@@ -76,6 +76,16 @@ class RolloutBootstrapTest(unittest.TestCase):
 
 
 
+class HighVramFlagTest(unittest.TestCase):
+    def test_presets_and_explicit_override(self):
+        a = td.parse_args([])
+        self.assertEqual((a.rollout_steps, a.pool_size), (32, 8))
+        b = td.parse_args(["--high-vram"])
+        self.assertEqual((b.rollout_steps, b.pool_size), (64, 32))
+        c = td.parse_args(["--high-vram", "--rollout-steps", "48"])
+        self.assertEqual((c.rollout_steps, c.pool_size), (48, 32))
+
+
 class OpponentMaskTest(unittest.TestCase):
     def test_exclude_orange_drops_only_opponent_seats(self):
         buf = td.RolloutStorage(3, 4, torch.device("cpu"))
