@@ -186,6 +186,20 @@ def face_ball(ctx: RewardContext) -> torch.Tensor:
     return _dot(ctx.cur.car.forward, ctx.dir_to_ball)
 
 
+@reward("aerial_approach")
+def aerial_approach(ctx: RewardContext, ball_height: float = 500.0) -> torch.Tensor:
+    """Airborne and closing on a high ball: rewards fast aerials, not just the touch.
+
+    Speed toward the ball (0-1 of max car speed) while our car is off the ground and the
+    ball is above ``ball_height``. Holding boost on the way up and the second jump are what
+    make that speed high, so a fast aerial pays most; jump/boost inputs themselves are
+    never paid (paying an input gets it spammed).
+    """
+    up = (ctx.cur.car.on_ground < 0.5) & (ctx.cur.ball_pos[..., 2] > ball_height)
+    closing = (_dot(ctx.cur.car.vel, ctx.dir_to_ball) / CAR_MAX_SPEED).clamp(0, 1)
+    return closing * up
+
+
 @reward("in_air")
 def in_air(ctx: RewardContext) -> torch.Tensor:
     return _f(ctx.cur.car.on_ground < 0.5)

@@ -203,6 +203,25 @@ class StackTest(unittest.TestCase):
         cur[0, 0, OPP_OFFSET:OPP_OFFSET + 2] = torch.tensor([400.0, 3000.0])  # no threat: race pays
         self.assertGreater(s.raw_values(ctx(prev, cur))[k, 0, 0].item(), 0.0)
 
+    def test_aerial_approach_pays_flying_at_a_high_ball_only(self):
+        def scene(ball_z=900.0, ground=0.0, vel=(0.0, 1500.0, 1200.0)):
+            s = blank()
+            s[0, 0, 0:3] = torch.tensor([0.0, 1000.0, ball_z])
+            s[0, 0, SELF_OFFSET:SELF_OFFSET + 3] = torch.tensor([0.0, 0.0, 300.0])
+            s[0, 0, SELF_OFFSET + 3:SELF_OFFSET + 6] = torch.tensor(vel)
+            s[0, 0, SELF_OFFSET + 16] = ground
+            return REWARDS["aerial_approach"](ctx(blank(), s))[0, 0].item()
+        fast, slow = scene(), scene(vel=(0.0, 600.0, 300.0))
+        self.assertGreater(fast, 0.75)
+        self.assertGreater(fast, slow * 2)
+        self.assertEqual(scene(ground=1.0), 0.0)                    # still on the ground
+        self.assertEqual(scene(ball_z=200.0), 0.0)                  # ball not high
+        self.assertEqual(scene(vel=(0.0, -1500.0, 0.0)), 0.0)       # flying away from it
+        st = RewardStack.from_toml(ROOT / "configs" / "rewards_d3.toml")
+        st.set_stage("score")
+        st.set_stage("outplay")
+        self.assertGreater(float(st.weights[st.labels.index("aerial_approach")]), 0.0)
+
     def test_kickoff_outcome_is_zero_sum(self):
         prev, cur = blank(4), blank(4)
         cur[..., 3:6] = torch.randn(4, 1, 3) * 1000          # same world ball velocity ...

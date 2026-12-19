@@ -52,6 +52,11 @@ weight = 0.5
 wrap = [{ op = "unless", cond = "opponent_aerial_threat" }]
 
 [[term]]
+reward = "aerial_approach"      # airborne speed toward a high ball: pays fast aerials
+weight = 0.0
+wrap = [{ op = "unless", cond = "opponent_aerial_threat" }]
+
+[[term]]
 reward = "back_post"            # potential: moving to the back post pays, leaving it costs
 weight = 0.0
 potential = 0.995
@@ -180,7 +185,10 @@ demoed = -1.0
 # ---- outplay: aerials (air time AND height, not wall-farmable), dribbles, pressure --
 [stage.outplay]
 goal = 25.0
-aerial_touch = 3.0
+aerial_touch = 4.0
+# Fast aerials (boost held on the way up, double jump): an aerial is ~10-20 steps, so
+# <= ~1.6 per aerial vs 4 for winning the touch and 25 for a goal.
+aerial_approach = 0.08
 touch_under_pressure = 0.5
 air_dribble = 0.03
 dribble_attack = 0.03
