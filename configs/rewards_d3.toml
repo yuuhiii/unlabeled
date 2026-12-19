@@ -2,19 +2,30 @@
 # Every term is [N,2] GPU torch; labels are what the [rewards] log line and stage
 # overrides refer to. List of built-ins: python/rewards/library.py, nyaa~
 #
+# Balance rule (learned the hard way on v2): per-step shaping must stay small next
+# to scoring. v2 paid 0.04/step for ball proximity + 0.02/step for goal-side, which
+# over the ~13 s discount horizon was worth about one goal, so self-play converged
+# on hugging the ball and camping (goals/min 1.0 -> 0.2, goal-side 98%). Here the
+# main dense signal is ball velocity toward the opponent net, which is zero-sum
+# between the seats (camping earns nothing), and positional terms are tiny.
+#
 # Add your own: put `@reward("my_term")` functions in a module, list it in
 # `imports`, then reference "my_term" below.
 
 imports = []
 device_rewards = false   # the Python stack replaces the profile's GPU-native terms
 
-# ---- outcome -------------------------------------------------------------
+# ---- outcome (dominant) ----------------------------------------------------
 [[term]]
 reward = "goal"
-weight = 10.0
+weight = 20.0
 
 [[term]]
 reward = "goal_speed"
+weight = 4.0
+
+[[term]]
+reward = "shot"
 weight = 2.0
 
 [[term]]
@@ -22,85 +33,64 @@ reward = "save"
 weight = 3.0
 
 [[term]]
-reward = "shot"
-weight = 1.0
-
-[[term]]
 reward = "clear"
 weight = 0.5
 
-# ---- ball control ---------------------------------------------------------
+# ---- attacking progress (zero-sum by construction) -------------------------
+[[term]]
+reward = "ball_velocity_to_goal"
+weight = 0.6
+
+[[term]]
+reward = "touch_toward_goal"
+weight = 1.5
+
+# ---- ball control ------------------------------------------------------------
 [[term]]
 reward = "touch"
-weight = 0.15
+weight = 0.1
 
 [[term]]
 label = "air_touch"
 reward = "touch_height"
 weight = 1.0
-params = { power = 1.0 }
 wrap = [{ op = "when", cond = "airborne" }]
 
 [[term]]
-reward = "touch_toward_goal"
-weight = 0.6
-
-[[term]]
 reward = "touch_under_pressure"
-weight = 0.4
-params = { radius = 800.0 }
+weight = 0.3
 
 [[term]]
+label = "dribble_attack"
 reward = "dribble"
 weight = 0.03
-
-[[term]]
-reward = "dribble_under_pressure"
-weight = 0.06
-
-[[term]]
-reward = "air_dribble"
-weight = 0.05
-
-[[term]]
-reward = "ball_velocity_to_goal"
-weight = 0.25
+wrap = [{ op = "multiply", reward = "ball_velocity_to_goal" }, { op = "positive" }, { op = "scale", k = 4.0 }]
 
 [[term]]
 reward = "kickoff_first_touch"
 weight = 1.0
 
-# ---- movement & boost ----------------------------------------------------
+# ---- movement & boost (small) ----------------------------------------------
 [[term]]
-reward = "velocity_player_to_ball"
-weight = 0.04
-
-[[term]]
-reward = "speed"
-weight = 0.01
-
-[[term]]
-reward = "boost_pickup_weighted"
-weight = 0.4
-
-[[term]]
-reward = "face_ball"
-weight = 0.004
-
-# ---- defence ---------------------------------------------------------------
-[[term]]
-label = "goal_side_defending"
-reward = "goal_side"
-weight = 0.02
-wrap = [{ op = "when", cond = "ball_own_half" }]
-
-[[term]]
-reward = "shadow"
+reward = "speed_toward_ball"
 weight = 0.015
 
 [[term]]
+reward = "speed"
+weight = 0.004
+
+[[term]]
+reward = "boost_pickup_weighted"
+weight = 0.3
+
+# ---- defence (small, possession-gated so it cannot become camping) --------
+[[term]]
+reward = "shadow"
+weight = 0.008
+
+[[term]]
 reward = "demoed"
-weight = -0.5
+weight = -0.3
 
 [[term]]
 reward = "demo"
@@ -108,16 +98,13 @@ weight = 0.3
 
 # ---- curriculum (stage names come from python/d3_dribble_profile.py) ------
 [stage.stage1_dribble_and_defense]
-goal = 15.0
-save = 3.5
+goal = 25.0
 air_touch = 0.8
-velocity_player_to_ball = 0.03
+speed_toward_ball = 0.01
 
 [stage.stage2_diamond3_1v1_match]
-goal = 20.0
-save = 4.0
-air_touch = 0.5
-touch = 0.08
-velocity_player_to_ball = 0.02
-speed = 0.005
-face_ball = 0.0
+goal = 30.0
+air_touch = 0.6
+touch = 0.05
+speed_toward_ball = 0.006
+speed = 0.002
