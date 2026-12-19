@@ -181,6 +181,19 @@ def supersonic(ctx: RewardContext) -> torch.Tensor:
     return _f(ctx.car_speed >= SUPERSONIC_SPEED)
 
 
+@reward("below_supersonic")
+def below_supersonic(ctx: RewardContext) -> torch.Tensor:
+    """How far under supersonic the car is: 1 standing still, 0 at supersonic (use a negative weight)."""
+    return ((SUPERSONIC_SPEED - ctx.car_speed) / SUPERSONIC_SPEED).clamp(0, 1)
+
+
+@reward("ground_supersonic_boost")
+def ground_supersonic_boost(ctx: RewardContext) -> torch.Tensor:
+    """Burning boost on the ground while already supersonic buys no speed, so it is waste~"""
+    grounded = ctx.cur.car.on_ground > 0.5
+    return _f(grounded & (ctx.car_speed >= SUPERSONIC_SPEED) & (ctx.boost_delta < 0))
+
+
 @reward("face_ball")
 def face_ball(ctx: RewardContext) -> torch.Tensor:
     return _dot(ctx.cur.car.forward, ctx.dir_to_ball)

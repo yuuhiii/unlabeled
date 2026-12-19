@@ -203,6 +203,32 @@ class StackTest(unittest.TestCase):
         cur[0, 0, OPP_OFFSET:OPP_OFFSET + 2] = torch.tensor([400.0, 3000.0])  # no threat: race pays
         self.assertGreater(s.raw_values(ctx(prev, cur))[k, 0, 0].item(), 0.0)
 
+    def test_below_supersonic_ramps_to_zero_and_outplay_penalizes_it(self):
+        cur = blank(3)
+        cur[:, 0, SELF_OFFSET + 4] = torch.tensor([0.0, 1100.0, 2300.0])
+        out = REWARDS["below_supersonic"](ctx(blank(3), cur))[:, 0]
+        self.assertAlmostEqual(out[0].item(), 1.0, places=5)
+        self.assertGreater(out[1].item(), 0.4)
+        self.assertEqual(out[2].item(), 0.0)
+        s = RewardStack.from_toml(ROOT / "configs" / "rewards_d3.toml")
+        s.set_stage("score")
+        s.set_stage("outplay")
+        self.assertLess(float(s.weights[s.labels.index("below_supersonic")]), 0.0)
+        self.assertLess(float(s.weights[s.labels.index("ground_supersonic_boost")]), 0.0)
+
+    def test_ground_supersonic_boost_flags_wasted_boost_only(self):
+        def scene(speed=2300.0, ground=1.0, boost_prev=50.0, boost_cur=48.0):
+            prev, cur = blank(), blank()
+            prev[0, 0, SELF_OFFSET + 15] = boost_prev
+            cur[0, 0, SELF_OFFSET + 15] = boost_cur
+            cur[0, 0, SELF_OFFSET + 4] = speed
+            cur[0, 0, SELF_OFFSET + 16] = ground
+            return REWARDS["ground_supersonic_boost"](ctx(prev, cur))[0, 0].item()
+        self.assertEqual(scene(), 1.0)
+        self.assertEqual(scene(speed=1800.0), 0.0)        # still accelerating
+        self.assertEqual(scene(ground=0.0), 0.0)          # boosting in the air is fine
+        self.assertEqual(scene(boost_cur=50.0), 0.0)      # not boosting
+
     def test_aerial_approach_pays_flying_at_a_high_ball_only(self):
         def scene(ball_z=900.0, ground=0.0, vel=(0.0, 1500.0, 1200.0)):
             s = blank()

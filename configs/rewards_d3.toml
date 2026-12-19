@@ -117,6 +117,14 @@ reward = "low_boost"               # 0 at >= 30 boost, 1 when empty; weighted ne
 weight = 0.0
 
 [[term]]
+reward = "below_supersonic"        # 1 standing still, 0 at supersonic; weighted negative
+weight = 0.0
+
+[[term]]
+reward = "ground_supersonic_boost" # boosting on the ground while already supersonic
+weight = 0.0
+
+[[term]]
 reward = "demo"
 weight = 0.0
 
@@ -210,3 +218,7 @@ in_air = 0.0
 boost_pickup_weighted = 2.0
 save_boost = 0.0
 low_boost = -0.01
+# Stay fast: standing still for 5 s costs ~0.75, so it never outweighs a save or a goal.
+below_supersonic = -0.01
+# Wasted boost on the ground at supersonic: ~0.45 per second of holding it.
+ground_supersonic_boost = -0.03
