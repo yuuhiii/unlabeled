@@ -269,14 +269,19 @@ class StrikerNet(nn.Module):
         *,
         deterministic: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return ``(actions [B], logp [B], value [B])`` in a single forward pass."""
+        """Return ``(actions [B], logp [B], value [B])`` in a single forward pass.
+
+        Sampling is Gumbel-max (an exact categorical sample) so the whole step
+        fuses under ``torch.compile`` instead of building a distribution object.
+        """
         logits, val = self.forward_all(obs)
-        dist = Categorical(logits=logits.float())
+        logp_all = F.log_softmax(logits.float(), dim=-1)
         if deterministic:
-            actions = logits.argmax(dim=-1)
+            actions = logp_all.argmax(dim=-1)
         else:
-            actions = dist.sample()
-        logp = dist.log_prob(actions)
+            u = torch.rand_like(logp_all).clamp_(1e-20, 1.0)
+            actions = (logp_all - torch.log(-torch.log(u))).argmax(dim=-1)
+        logp = logp_all.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
         return actions, logp, val.float()
 
     def evaluate_actions_and_value(
@@ -286,8 +291,10 @@ class StrikerNet(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return ``(logp [B], entropy [B], value [B])`` in a single forward pass."""
         logits, val = self.forward_all(obs)
-        dist = Categorical(logits=logits.float())
-        return dist.log_prob(actions), dist.entropy(), val.float()
+        logp_all = F.log_softmax(logits.float(), dim=-1)
+        logp = logp_all.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
+        entropy = -(logp_all.exp() * logp_all).sum(dim=-1)
+        return logp, entropy, val.float()
 
 
 def build_striker_net(

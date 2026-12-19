@@ -94,7 +94,7 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
 
     raw = td.StrikerNet().cuda()
-    model = torch.compile(raw) if args.compile else raw
+    model = td.CompiledPolicy(raw) if args.compile else raw
     report: dict[str, object] = {"rollout": {}, "train_step_ms": {}}
     for count in (int(c) for c in args.counts.split(",")):
         r = profile_rollout(args, count, model)

@@ -188,6 +188,39 @@ class StrikerNetTest(unittest.TestCase):
         torch.testing.assert_close(logits[0::2], logits[1::2], atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(value[0::2], value[1::2], atol=1e-4, rtol=1e-4)
 
+    def test_fast_logp_entropy_match_categorical(self):
+        import torch
+        from torch.distributions import Categorical
+        from rl_arch import StrikerNet
+
+        torch.manual_seed(2)
+        net = StrikerNet().eval()
+        obs = {"q": torch.randn(64, 32), "kv": torch.randn(64, 37, 24)}
+        acts = torch.randint(0, 90, (64,))
+        with torch.no_grad():
+            logp, ent, _ = net.evaluate_actions_and_value(obs, acts)
+            ref = Categorical(logits=net.forward_all(obs)[0].float())
+            a2, logp2, _ = net.act_and_value(obs)
+        torch.testing.assert_close(logp, ref.log_prob(acts), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(ent, ref.entropy(), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(logp2, ref.log_prob(a2), atol=1e-5, rtol=1e-5)
+
+    def test_gumbel_sampling_matches_softmax_frequencies(self):
+        import torch
+        from rl_arch import StrikerNet
+
+        torch.manual_seed(3)
+        net = StrikerNet().eval()
+        with torch.no_grad():
+            net.actor_head.weight.zero_()
+            net.actor_head.bias.copy_(torch.linspace(-2.0, 2.0, 90))
+            n = 200_000
+            obs = {"q": torch.zeros(n, 32), "kv": torch.zeros(n, 37, 24)}
+            acts, _, _ = net.act_and_value(obs)
+        freq = torch.bincount(acts, minlength=90).float() / n
+        probs = torch.softmax(torch.linspace(-2.0, 2.0, 90), dim=0)
+        self.assertLess(float((freq - probs).abs().max()), 0.004)
+
     def test_forward_is_deterministic_and_finite(self):
         import torch
         from rl_arch import StrikerNet

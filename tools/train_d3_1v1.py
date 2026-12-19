@@ -90,6 +90,27 @@ def _extract_nexto_kinematics(
 OBS_DTYPE = torch.float16
 
 
+class CompiledPolicy:
+    """Compiles the methods the trainer calls; ``torch.compile(model)`` only
+    compiles ``forward()``, leaving ``act_and_value`` & co. in eager mode."""
+
+    def __init__(self, model: StrikerNet) -> None:
+        self._orig_mod = model
+        self.act_and_value = torch.compile(model.act_and_value)
+        self.value = torch.compile(model.value)
+        self.evaluate_actions_and_value = torch.compile(model.evaluate_actions_and_value)
+
+    def train(self, mode: bool = True) -> "CompiledPolicy":
+        self._orig_mod.train(mode)
+        return self
+
+    def eval(self) -> "CompiledPolicy":
+        return self.train(False)
+
+    def parameters(self):
+        return self._orig_mod.parameters()
+
+
 class RolloutStorage:
     """Pre-allocated GPU rollout buffers for Nexto dict obs + 90 discrete actions."""
 
@@ -529,7 +550,7 @@ def main(argv: list[str] | None = None) -> None:
         prev_snapshot = copy.deepcopy(model).eval()
         print(f"[resume] loaded {resume_path} at update={start_update - 1}, steps={total_agent_steps:,}")
 
-    train_model: Any = torch.compile(model) if args.compile else model
+    train_model: Any = CompiledPolicy(model) if args.compile else model
     schedule = build_d3_schedule(args.updates)
     buf = RolloutStorage(args.rollout_steps, env.count, device)
 
