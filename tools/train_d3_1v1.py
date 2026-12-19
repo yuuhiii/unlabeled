@@ -432,7 +432,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device-index", type=int, default=0)
     p.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--compile", action="store_true", default=False)
+    p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--checkpoint-dir", default="checkpoints/d3_1v1")
     p.add_argument("--resume", default=None, help="Path to .pt checkpoint to resume from (or 'auto')")
     p.add_argument("--eval-interval", type=int, default=25)
