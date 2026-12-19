@@ -177,6 +177,8 @@ class RolloutStorage:
         self.next_values = torch.empty((t_steps, n_envs, 2), **f32)
         self.terminated = torch.empty((t_steps, n_envs), **u8)
         self.truncated = torch.empty((t_steps, n_envs), **u8)
+        # +1 blue scored, -1 orange scored, 0 no goal (needs the "state" obs output)
+        self.goal_side = torch.zeros((t_steps, n_envs), dtype=torch.int8, device=device)
         self.valid_idx: torch.Tensor | None = None
 
     def exclude_orange(self, n_arenas: int) -> None:
@@ -288,6 +290,10 @@ def collect_rollout_fast(
             buf.rewards[t].mul_(reward_scale)
         buf.terminated[t].copy_(out.terminated)
         buf.truncated[t].copy_(out.truncated)
+        if "state" in cur_obs:
+            # the ball is in the half it went in on the step before the goal (blue's view = world frame)
+            side = torch.sign(cur_obs["state"][:, 0, 1].float()) * out.terminated.float()
+            buf.goal_side[t].copy_(side)
         for lo, hi, opp in opponents or ():
             if hasattr(opp, "reset_where"):
                 opp.reset_where(out.done[lo:hi])
@@ -379,6 +385,23 @@ def ppo_update_fast(
 
 
 @torch.no_grad()
+def live_goal_counts(goal_side: torch.Tensor, ranges: dict[str, tuple[int, int]]) -> dict[str, float]:
+    """Goals the learner (blue) scored and conceded per opponent group in this rollout (one host sync)."""
+    groups = [(k, lo, hi) for k, (lo, hi) in ranges.items() if hi > lo]
+    if not groups:
+        return {}
+    gs = goal_side.to(torch.int32)
+    counts = torch.stack([torch.stack(((gs[:, lo:hi] > 0).sum(), (gs[:, lo:hi] < 0).sum()))
+                          for _, lo, hi in groups]).tolist()
+    out: dict[str, float] = {}
+    for (k, _, _), (scored, conceded) in zip(groups, counts):
+        out[f"live_for_vs_{k}"] = float(scored)
+        out[f"live_against_vs_{k}"] = float(conceded)
+        if scored + conceded > 0:
+            out[f"live_share_vs_{k}"] = scored / (scored + conceded)
+    return out
+
+
 def evaluate_policy(
     eval_env: RLTrainEnv,
     model: StrikerNet,
@@ -602,7 +625,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--resume", default=None, help="Path to .pt checkpoint to resume from (or 'auto')")
     p.add_argument("--eval-interval", type=int, default=25)
     p.add_argument("--save-interval", type=int, default=25)
-    p.add_argument("--log-interval", type=int, default=5)
+    p.add_argument("--log-interval", type=int, default=1)
     p.add_argument("--rewards", default=None,
                    help="TOML reward config for the Python reward stack (adds a state obs output)")
     p.add_argument("--nexto", default=None, help="Path to Nexto's nexto-model.pt to train/eval against")
@@ -863,6 +886,9 @@ def main(argv: list[str] | None = None) -> None:
         total_sps = batch_steps / max(t1 - t0, 1e-9)
         rew_mean = raw_rew_mean
         live_frac = loss_mask(buf.terminated, buf.truncated).mean().item()
+        live_goals = live_goal_counts(buf.goal_side, {
+            "nexto": (0, n_nexto), "qm": (n_nexto, n_nexto + n_qm),
+            "self": (n_nexto + n_qm + n_pool, env.count)})
 
         if update % args.log_interval == 0 or update == start_update or update == args.updates:
             elapsed_min = (t1 - run_start) / 60.0
@@ -873,6 +899,8 @@ def main(argv: list[str] | None = None) -> None:
                 f"live={live_frac:.3f} goals={stats.get('terminated', 0)} t={elapsed_min:.1f}m"
                 + (f" ret_std={normalizer.std.item():.3f}" if normalizer is not None else "")
                 + f" stage={stages.stage_name} elo={pool.learner_elo:.0f}"
+                + "".join(f" live_vs_{k}={100 * live_goals[f'live_share_vs_{k}']:.0f}%"
+                          for k in ("nexto", "qm") if f"live_share_vs_{k}" in live_goals)
             )
             if py_rewards is not None:
                 reward_terms = py_rewards.stack.pop_breakdown()
@@ -884,7 +912,7 @@ def main(argv: list[str] | None = None) -> None:
                 live_frac=live_frac, episodes_ended=stats.get("terminated", 0),
                 ret_std=normalizer.std.item() if normalizer is not None else None,
                 lr=optimizer.param_groups[0]["lr"], stage=stages.stage_name, elo=pool.learner_elo,
-                reward_terms=reward_terms,
+                reward_terms=reward_terms, **live_goals,
             )
 
         do_eval = (update % args.eval_interval == 0) or (update == args.updates)

@@ -56,6 +56,12 @@ QM_PANELS = [
     ("Goals per eval vs ?", 1.0, [("goals_for_vs_qm", "scored"), ("goals_against_vs_qm", "conceded")]),
     ("Kickoff first touch (%)", 100.0, [("kickoff_win_vs_qm", "vs ?"), ("kickoff_win_vs_nexto", "vs Nexto")]),
 ]
+# Every update, from the training games against each opponent (no extra eval cost).
+LIVE_PANELS = [
+    ("Goal share in training games (%)", 100.0, [("live_share_vs_qm", "vs ?"), ("live_share_vs_nexto", "vs Nexto")]),
+    ("Goals per update vs ?", 1.0, [("live_for_vs_qm", "scored"), ("live_against_vs_qm", "conceded")]),
+    ("Goals per update vs Nexto", 1.0, [("live_for_vs_nexto", "scored"), ("live_against_vs_nexto", "conceded")]),
+]
 
 
 def load(run_dir: Path) -> list[dict]:
@@ -145,7 +151,8 @@ def plot_multi(rows, panels, xs, stages, xlabel, title, path, require) -> bool:
             pts = [(x, r[key] * scale) for x, r in zip(xs, rows) if r.get(key) is not None]
             if pts:
                 ax.plot([p[0] for p in pts], [p[1] for p in pts], color=color, linewidth=1.5, label=name,
-                        marker="o", markersize=4, markeredgecolor=SURFACE, markeredgewidth=1)
+                        marker="o" if len(pts) <= 60 else None, markersize=4,
+                        markeredgecolor=SURFACE, markeredgewidth=1)
         _style(ax, label, xlabel)
         _stage_lines(ax, stages)
         ax.legend(frameon=False, fontsize=8, labelcolor=TEXT, loc="best")
@@ -207,6 +214,9 @@ def main() -> None:
     train, txs = by_kind.get("train", ([], []))
     if _panels(train, TRAIN_PANELS, txs, stages, xlabel, f"{title}: training", out / "training.png", False):
         wrote.append("training.png")
+    if plot_multi(train, LIVE_PANELS, txs, stages, xlabel, f"{title}: live (every update)", out / "live.png",
+                  require="live_for_vs_nexto"):
+        wrote.append("live.png")
     if plot_rewards(train, txs, stages, xlabel, f"{title}: reward terms", out / "rewards.png"):
         wrote.append("rewards.png")
     ev, exs = by_kind.get("eval", ([], []))

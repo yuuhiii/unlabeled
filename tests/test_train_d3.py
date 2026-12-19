@@ -76,6 +76,41 @@ class RolloutBootstrapTest(unittest.TestCase):
 
 
 
+class GoalEnv(FakeEnv):
+    """Arena 0: ball in orange's half then a goal (blue scores); arena 1: blue's half then a goal."""
+
+    def _with_state(self, obs):
+        state = torch.zeros((N, 2, 4))
+        state[0, :, 1], state[1, :, 1] = 5000.0, -5000.0
+        return {**obs, "state": state}
+
+    def __init__(self):
+        super().__init__({})
+        self.obs = self._with_state(self.obs)
+
+    def step(self, actions):
+        out = super().step(actions)
+        self.obs = self._with_state(self.obs)
+        term = torch.zeros(N, dtype=torch.uint8)
+        if self.t == 2:
+            term[0] = term[1] = 1
+        return NS(obs=self.obs, rewards=out.rewards, terminated=term, truncated=out.truncated)
+
+
+class LiveGoalTest(unittest.TestCase):
+    def test_rollout_records_scoring_side_and_counts_per_group(self):
+        buf = td.RolloutStorage(3, N, torch.device("cpu"))
+        td.collect_rollout_fast(GoalEnv(), FakeModel(), buf, None)
+        self.assertEqual(buf.goal_side[1, :2].tolist(), [1, -1])
+        self.assertEqual(int(buf.goal_side.abs().sum()), 2)
+        live = td.live_goal_counts(buf.goal_side, {"nexto": (0, 1), "qm": (1, 2), "pool": (2, 2)})
+        self.assertEqual(live["live_for_vs_nexto"], 1.0)
+        self.assertEqual(live["live_share_vs_nexto"], 1.0)
+        self.assertEqual(live["live_against_vs_qm"], 1.0)
+        self.assertEqual(live["live_share_vs_qm"], 0.0)
+        self.assertNotIn("live_for_vs_pool", live)
+
+
 class HighVramFlagTest(unittest.TestCase):
     def test_presets_and_explicit_override(self):
         a = td.parse_args([])
