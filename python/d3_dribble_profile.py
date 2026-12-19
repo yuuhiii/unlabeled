@@ -237,9 +237,19 @@ def build_d3_profile(
     n_blocks: int = 1,
     checkpoint_dir: str | None = None,
     with_state: bool = False,
+    extra_action_rows: list[list[float]] | None = None,
+    obs_transform: Any = None,
 ) -> TrainingProfile:
-    """Build a validated, serializable :class:`TrainingProfile` for D3 1v1."""
+    """Build a validated, serializable :class:`TrainingProfile` for D3 1v1.
+
+    ``extra_action_rows`` are appended after the 90 policy actions (rows only an
+    opponent picks); ``obs_transform`` adds outputs to the observation spec.
+    """
     action_table = build_nexto_action_table().tolist()  # shared with the Nexto opponent
+    action_table += [list(map(float, r)) for r in (extra_action_rows or [])]
+    obs_spec = with_state_output(make_obs_profile("nexto")) if with_state else None
+    if obs_transform is not None:
+        obs_spec = obs_transform(obs_spec if obs_spec is not None else make_obs_profile("nexto"))
     reward_spec = build_d3_reward_spec().to_dict()
     reset_spec = build_d3_reset_spec().to_dict()
 
@@ -257,12 +267,12 @@ def build_d3_profile(
         },
         "action": {
             "profile": "discrete",
-            "table_rows": ACTION_DIM_90,
+            "table_rows": len(action_table),
             "table": action_table,
         },
         "observation": (
-            {"profile": "custom", "obs_spec": with_state_output(make_obs_profile("nexto"))}
-            if with_state
+            {"profile": "custom", "obs_spec": obs_spec}
+            if obs_spec is not None
             else {"profile": "nexto", "obs_spec": None}
         ),
         "reward": {

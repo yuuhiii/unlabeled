@@ -269,7 +269,13 @@ def collect_rollout_fast(
 
         act_2d = actions.reshape(n, 2).contiguous()
         for lo, hi, opp in opponents or ():
-            act_2d[lo:hi, 1] = opp.act(cur_obs["q"][lo:hi, 1], cur_obs["kv"][lo:hi, 1])
+            if hasattr(opp, "act_obs"):
+                act_2d[lo:hi, 1] = opp.act_obs(cur_obs, lo, hi)
+            else:
+                act_2d[lo:hi, 1] = opp.act(cur_obs["q"][lo:hi, 1], cur_obs["kv"][lo:hi, 1])
+        for lo, hi, opp in opponents or ():
+            if hasattr(opp, "observe"):
+                opp.observe(act_2d[lo:hi])
         buf.actions[t].copy_(act_2d)
         buf.logp[t].copy_(logp.reshape(n, 2))
         buf.values[t].copy_(values.reshape(n, 2))
@@ -282,6 +288,9 @@ def collect_rollout_fast(
             buf.rewards[t].mul_(reward_scale)
         buf.terminated[t].copy_(out.terminated)
         buf.truncated[t].copy_(out.truncated)
+        for lo, hi, opp in opponents or ():
+            if hasattr(opp, "reset_where"):
+                opp.reset_where(out.done[lo:hi])
 
         cur_obs = out.obs
         # V(terminal_obs) only matters for truncated rows, which are rare;
@@ -473,10 +482,17 @@ def evaluate_policy(
                 blue_obs = {"q": obs["q"][:, 0], "kv": obs["kv"][:, 0]}
                 orange_obs = {"q": obs["q"][:, 1], "kv": obs["kv"][:, 1]}
                 act_b, _, _ = model.act_and_value(blue_obs, deterministic=False)
-                act_o, _, _ = opponent.act_and_value(orange_obs, deterministic=False)
+                if hasattr(opponent, "act_obs"):
+                    act_o = opponent.act_obs(obs, 0, n)
+                else:
+                    act_o, _, _ = opponent.act_and_value(orange_obs, deterministic=False)
                 act_2d = torch.stack((act_b, act_o), dim=1).contiguous()
+        if hasattr(opponent, "observe"):
+            opponent.observe(act_2d)
 
         out = eval_env.step(act_2d)
+        if hasattr(opponent, "reset_where"):
+            opponent.reset_where(out.done)
         prev_done = out.done.bool().clone()
         term = out.terminated.bool()
         if term.any():
@@ -591,6 +607,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="TOML reward config for the Python reward stack (adds a state obs output)")
     p.add_argument("--nexto", default=None, help="Path to Nexto's nexto-model.pt to train/eval against")
     p.add_argument("--nexto-frac", type=float, default=0.1, help="Share of arenas where Nexto drives orange")
+    p.add_argument("--qm", default=None, help="QuestionMark policy/ dir: '?' drives orange in --qm-frac arenas")
+    p.add_argument("--qm-frac", type=float, default=0.1, help="Share of arenas where '?' drives orange")
     p.add_argument("--eval-steps", type=int, default=450, help="Decision steps per eval (450 = 30 s)")
     p.add_argument("--reward-scale", type=float, default=1.0, help="Multiply all rewards (keeps value targets sane)")
     p.add_argument("--max-minutes", type=float, default=0.0, help="Graceful stop after N minutes (0=off)")
@@ -622,7 +640,15 @@ def main(argv: list[str] | None = None) -> None:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = ckpt_dir / "metrics.jsonl"
 
+    qm_rows: list[list[float]] | None = None
+    qm_obs = None
+    if args.qm:
+        from python.qm_opponent import QmOpponent, with_qm_output
+        qm_rows = QmOpponent.extra_action_rows(Path(args.qm))
+        qm_obs = with_qm_output
     profile = build_d3_profile(
+        extra_action_rows=qm_rows,
+        obs_transform=qm_obs,
         soccar_dir=args.soccar,
         count=args.count,
         rollout_steps=args.rollout_steps,
@@ -649,6 +675,8 @@ def main(argv: list[str] | None = None) -> None:
 
     env = RLTrainEnv.from_profile(profile)
     eval_profile = build_d3_profile(
+        extra_action_rows=qm_rows,
+        obs_transform=qm_obs,
         soccar_dir=args.soccar,
         count=args.eval_count,
         ticks=args.ticks,
@@ -714,10 +742,15 @@ def main(argv: list[str] | None = None) -> None:
     if args.nexto:
         nexto = NextoOpponent(args.nexto, device)
         n_nexto = int(round(env.count * args.nexto_frac))
+    qm = None
+    n_qm = 0
+    if args.qm:
+        qm = QmOpponent(Path(args.qm), device, base_table=build_nexto_action_table().tolist())
+        n_qm = int(round(env.count * args.qm_frac))
     n_pool = int(round(env.count * args.pool_frac))
-    buf.exclude_orange(n_nexto + n_pool)
-    print(f"[opponents] Nexto drives orange in {n_nexto}, past snapshots in {n_pool}, "
-          f"self-play in {env.count - n_nexto - n_pool} of {env.count} arenas")
+    buf.exclude_orange(n_nexto + n_qm + n_pool)
+    print(f"[opponents] Nexto drives orange in {n_nexto}, ? in {n_qm}, past snapshots in {n_pool}, "
+          f"self-play in {env.count - n_nexto - n_qm - n_pool} of {env.count} arenas")
     pool = OpponentPool(capacity=args.pool_size)
     if "pool" in resumed_extra:
         pool.load_state_dict(resumed_extra["pool"], lambda: copy.deepcopy(model))
@@ -762,8 +795,8 @@ def main(argv: list[str] | None = None) -> None:
         "meta", start_update - 1, total_agent_steps,
         args=vars(args), params=n_params, actor_params=sum(
             p.numel() for name, p in model.named_parameters() if not name.startswith("critic")),
-        arenas={"total": env.count, "nexto": n_nexto, "pool": n_pool,
-                "self_play": env.count - n_nexto - n_pool},
+        arenas={"total": env.count, "nexto": n_nexto, "qm": n_qm, "pool": n_pool,
+                "self_play": env.count - n_nexto - n_qm - n_pool},
         reward_config=stage_cfg, resumed=resume_path is not None and resume_path.exists(),
     )
     run_start = time.perf_counter()
@@ -792,10 +825,13 @@ def main(argv: list[str] | None = None) -> None:
         opponents: list[tuple[int, int, Any]] = []
         if nexto is not None and n_nexto > 0:
             opponents.append((0, n_nexto, nexto))
+        if qm is not None and n_qm > 0:
+            opponents.append((n_nexto, n_nexto + n_qm, qm))
         if n_pool > 0:
             snap = pool.pick(rng)
             opp_model = snap.model if snap is not None else (prev_snapshot or getattr(train_model, "_orig_mod", train_model))
-            opponents.append((n_nexto, n_nexto + n_pool, SnapshotActor(opp_model, amp_dtype)))
+            lo = n_nexto + n_qm
+            opponents.append((lo, lo + n_pool, SnapshotActor(opp_model, amp_dtype)))
         collect_rollout_fast(env, train_model, buf, amp_dtype, py_rewards, opponents, args.reward_scale)
         raw_rew_mean = buf.rewards.mean().item()
         if normalizer is not None:
@@ -869,6 +905,12 @@ def main(argv: list[str] | None = None) -> None:
                 last_eval["goals_against_vs_nexto"] = ev_n["orange_goals"]
                 last_eval["kickoff_win_vs_nexto"] = ev_n["kickoff_first_touch_rate"]
                 last_eval["kickoff_forward_vs_nexto"] = ev_n["kickoff_forward_rate"]
+            if qm is not None:
+                ev_q = evaluate_policy(eval_env, raw_m, qm, steps=args.eval_steps, amp_dtype=amp_dtype)
+                last_eval["win_rate_vs_qm"] = ev_q["win_rate_vs_prev"]
+                last_eval["goals_for_vs_qm"] = ev_q["blue_goals"]
+                last_eval["goals_against_vs_qm"] = ev_q["orange_goals"]
+                last_eval["kickoff_win_vs_qm"] = ev_q["kickoff_first_touch_rate"]
                 pool.record(None, ev_n["win_rate_vs_prev"], int(ev_n["blue_goals"] + ev_n["orange_goals"]))
             snap = pool.pick(rng)
             if snap is not None:
@@ -918,6 +960,9 @@ def main(argv: list[str] | None = None) -> None:
                    f"kick_vs_nexto={100 * last_eval['kickoff_win_vs_nexto']:.0f}%/"
                    f"{100 * last_eval['kickoff_forward_vs_nexto']:.0f}% "
                    if "win_rate_vs_nexto" in last_eval else "")
+                + (f"vs_qm={100 * last_eval['win_rate_vs_qm']:.0f}% "
+                   f"({last_eval['goals_for_vs_qm']:.0f}-{last_eval['goals_against_vs_qm']:.0f}) "
+                   if "win_rate_vs_qm" in last_eval else "")
                 + f"{'(NEW BEST)' if is_best else ''}"
             )
             runlog.log("eval", update, total_agent_steps, stage=stages.stage_name, is_best=is_best,
