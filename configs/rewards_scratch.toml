@@ -1,0 +1,103 @@
+# From-scratch 1v1 rewards with as few rules as possible (tools/train_d3_1v1.py --rewards).
+#
+# Two stages only:
+#   start : learn to reach and hit the ball (touch, speed toward it, face it)
+#   play  : win games: goals, ball toward their net, hard touches, saves, kickoffs
+# Everything one car earns in play the other loses (mirrored or zero_sum), so
+# self-play can't farm it. No habit rewards (aerial approach, back post, boost
+# floors...): those taught the old bot to collect reward instead of winning, nyaa~
+#
+# Horizon (~200 steps at 15 Hz, gamma 0.995): dense play terms stay well under a goal.
+
+imports = []
+device_rewards = false
+
+start_lr = 2e-4
+gate_patience = 3
+
+action_smoothness = { steer = 0.01, pitch = 0.005, yaw = 0.005, roll = 0.005 }
+
+[[gate]]
+stage = "play"
+metric = "touches_per_min"   # eval: ball touches per arena-minute by the learner
+threshold = 40.0
+lr = 1e-4
+
+# ---- start stage weights --------------------------------------------------------
+[[term]]
+reward = "touch"
+weight = 5.0
+
+[[term]]
+reward = "speed_toward_ball"
+weight = 0.5
+
+[[term]]
+reward = "face_ball"
+weight = 0.1
+
+[[term]]
+reward = "in_air"
+weight = 0.015
+
+[[term]]
+reward = "goal"                    # signed: +scored, -conceded
+weight = 10.0
+
+[[term]]
+reward = "ball_velocity_to_goal"   # mirrored per seat, so already zero-sum
+weight = 0.0
+
+[[term]]
+reward = "touch_strength"          # hard hits only; a ball resting on the roof pays ~0
+weight = 0.0
+wrap = [{ op = "zero_sum" }]
+
+[[term]]
+reward = "aerial_touch"            # winning the ball in the air
+weight = 0.0
+wrap = [{ op = "zero_sum" }]
+
+[[term]]
+reward = "save"
+weight = 0.0
+wrap = [{ op = "zero_sum" }]
+
+[[term]]
+reward = "demo"
+weight = 0.0
+wrap = [{ op = "zero_sum" }]
+
+[[term]]
+reward = "boost_pickup_weighted"
+weight = 0.3
+
+# ---- kickoffs (every stage) -----------------------------------------------------
+[[term]]
+label = "kickoff_speed"
+reward = "speed_toward_ball"
+weight = 0.05
+wrap = [{ op = "when", cond = "kickoff" }]
+
+[[term]]
+label = "kickoff_win"
+reward = "kickoff_first_touch"
+weight = 2.0
+wrap = [{ op = "zero_sum" }]
+
+[[term]]
+reward = "kickoff_outcome"         # ball's speed toward their half, mirrored per seat
+weight = 3.0
+
+# ---- play: touching is learned; now pay for winning -----------------------------
+[stage.play]
+touch = 0.0
+speed_toward_ball = 0.02
+face_ball = 0.0
+in_air = 0.0
+goal = 20.0
+ball_velocity_to_goal = 0.05
+touch_strength = 1.0
+aerial_touch = 1.5
+save = 3.0
+demo = 0.5
