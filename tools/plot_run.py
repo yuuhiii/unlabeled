@@ -50,6 +50,12 @@ EVAL_PANELS = [
     ("win_rate_vs_pool", "Goal share vs past selves (%)", 100.0),
     ("elo", "Elo (Nexto = 1500)", 1.0),
 ]
+# "?" (QuestionMark) panels: (title, scale, [(key, legend label), ...]), "?" first, Nexto as reference.
+QM_PANELS = [
+    ("Goal share (%)", 100.0, [("win_rate_vs_qm", "vs ?"), ("win_rate_vs_nexto", "vs Nexto")]),
+    ("Goals per eval vs ?", 1.0, [("goals_for_vs_qm", "scored"), ("goals_against_vs_qm", "conceded")]),
+    ("Kickoff first touch (%)", 100.0, [("kickoff_win_vs_qm", "vs ?"), ("kickoff_win_vs_nexto", "vs Nexto")]),
+]
 
 
 def load(run_dir: Path) -> list[dict]:
@@ -129,6 +135,27 @@ def _panels(rows, panels, xs, stages, xlabel, title, path, markers):
     return True
 
 
+def plot_multi(rows, panels, xs, stages, xlabel, title, path, require) -> bool:
+    """One row of panels with several series each; skipped until ``require`` has data."""
+    if not any(r.get(require) is not None for r in rows):
+        return False
+    fig, axes = plt.subplots(1, len(panels), figsize=(13, 3.6), facecolor=SURFACE, squeeze=False)
+    for ax, (label, scale, series) in zip(axes.flat, panels):
+        for color, (key, name) in zip(SERIES, series):
+            pts = [(x, r[key] * scale) for x, r in zip(xs, rows) if r.get(key) is not None]
+            if pts:
+                ax.plot([p[0] for p in pts], [p[1] for p in pts], color=color, linewidth=1.5, label=name,
+                        marker="o", markersize=4, markeredgecolor=SURFACE, markeredgewidth=1)
+        _style(ax, label, xlabel)
+        _stage_lines(ax, stages)
+        ax.legend(frameon=False, fontsize=8, labelcolor=TEXT, loc="best")
+    fig.suptitle(title, x=0.01, ha="left", fontsize=12, color=TEXT)
+    fig.tight_layout()
+    fig.savefig(path, dpi=130, facecolor=SURFACE)
+    plt.close(fig)
+    return True
+
+
 def plot_rewards(train, xs, stages, xlabel, title, path, top_n=8) -> bool:
     terms: dict[str, list[tuple[float, float]]] = {}
     for x, r in zip(xs, train):
@@ -185,6 +212,9 @@ def main() -> None:
     ev, exs = by_kind.get("eval", ([], []))
     if _panels(ev, EVAL_PANELS, exs, stages, xlabel, f"{title}: evaluation", out / "eval.png", True):
         wrote.append("eval.png")
+    if plot_multi(ev, QM_PANELS, exs, stages, xlabel, f"{title}: vs ? (QuestionMark)", out / "qm.png",
+                  require="win_rate_vs_qm"):
+        wrote.append("qm.png")
     print(f"{len(rows)} rows ({len(train)} train, {len(ev)} eval, {len(stages)} stage changes) "
           f"-> {out}: {', '.join(wrote) or 'nothing to plot'}")
 
