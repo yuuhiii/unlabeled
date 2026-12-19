@@ -16,18 +16,18 @@ imports = []
 device_rewards = false
 
 start_lr = 2e-4
-gate_patience = 2   # consecutive evals above threshold before a gate opens
+gate_patience = 3   # consecutive evals above threshold before a gate opens
 
 [[gate]]
 stage = "score"
 metric = "touches_per_min"   # eval: ball touches per arena-minute by the learner
-threshold = 12.0
+threshold = 40.0             # 12 opened after 40 updates in the d5 test (eval counter is generous)
 lr = 1e-4
 
 [[gate]]
 stage = "outplay"
-metric = "elo"               # Elo anchored at Nexto = 1500 (1300 ~ 24% goal share vs Nexto)
-threshold = 1300.0
+metric = "win_rate_vs_nexto" # goal share vs Nexto from kickoffs (Elo moves ~1 pt/eval this far below)
+threshold = 0.15
 lr = 8e-5
 
 # ---- start stage weights (guide stage 1: touch 50 / speed 5 / face 1 / air 0.15) ----
@@ -114,7 +114,10 @@ wrap = [{ op = "multiply", reward = "ball_velocity_to_goal" }, { op = "positive"
 [stage.score]
 goal = 20.0
 ball_velocity_to_goal = 0.05
-touch = 0.3
+# Plain touch fires on every contact, so a ball resting on the roof paid out each
+# step: in the d5 test it reached 60x the goal reward and the bot farmed dribbles.
+# touch_strength is ~0 for a resting ball, so only real hits pay.
+touch = 0.0
 touch_strength = 1.5
 speed_toward_ball = 0.02
 face_ball = 0.005
@@ -129,7 +132,6 @@ demoed = -1.0
 # ---- outplay: aerials (air time AND height, not wall-farmable), dribbles, pressure --
 [stage.outplay]
 goal = 25.0
-touch = 0.1
 aerial_touch = 3.0
 touch_under_pressure = 0.5
 air_dribble = 0.03
