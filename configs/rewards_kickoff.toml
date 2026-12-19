@@ -1,0 +1,37 @@
+# Kickoff specialist (tools/train_d3_1v1.py --kickoff-only --max-episode-steps 60).
+#
+# Every episode is one kickoff plus ~4 s of play after it, so only the kickoff and its
+# immediate follow-up matter: win the first touch, send the ball into their half, and
+# keep it moving at their goal. Everything that pays one car pays the other car the
+# negative (zero-sum), so self-play can't farm it. Start from the main bot's weights
+# (--init-weights) so it already drives; this run only specialises it, nyaa~
+
+imports = []
+device_rewards = false
+start_lr = 5e-5        # fine-tuning a trained network: smaller steps than from scratch
+
+action_smoothness = { steer = 0.01, pitch = 0.005, yaw = 0.005, roll = 0.005 }
+
+[[term]]
+label = "kickoff_speed"            # get there fast: ~38 steps to contact -> <= ~1.9
+reward = "speed_toward_ball"
+weight = 0.05
+wrap = [{ op = "when", cond = "kickoff" }]
+
+[[term]]
+label = "kickoff_win"              # +2 first touch, -2 if the opponent gets it
+reward = "kickoff_first_touch"
+weight = 2.0
+wrap = [{ op = "zero_sum" }]
+
+[[term]]
+reward = "kickoff_outcome"         # ball's speed toward their half as it leaves the kickoff
+weight = 3.0
+
+[[term]]
+reward = "ball_velocity_to_goal"   # the follow-up: keep the ball going at their net
+weight = 0.1                       # ~60 steps -> <= ~6; each seat sees it mirrored: zero-sum already
+
+[[term]]
+reward = "goal"                    # kickoff goals happen inside 4 s; conceding one costs the same
+weight = 10.0

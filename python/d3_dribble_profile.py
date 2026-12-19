@@ -130,8 +130,14 @@ def build_d3_reward_spec() -> RewardSpec:
     )
 
 
-def build_d3_reset_spec() -> ResetSpec:
-    """Return the 6-scenario GPU-native reset spec focused on 1v1 D3 skills."""
+def build_d3_reset_spec(kickoff_only: bool = False) -> ResetSpec:
+    """Return the 6-scenario GPU-native reset spec focused on 1v1 D3 skills.
+
+    ``kickoff_only``: every episode starts at a standard kickoff (specialist training).
+    """
+    if kickoff_only:
+        return ResetSpec(scenarios=[ResetScenario(name="kickoff", kind="kickoff", weight=1.0,
+                                                  params=[0.0] * 16)])
     return ResetSpec(
         scenarios=[
             # 0: Standard 1v1 kickoffs
@@ -239,6 +245,7 @@ def build_d3_profile(
     with_state: bool = False,
     extra_action_rows: list[list[float]] | None = None,
     obs_transform: Any = None,
+    kickoff_only: bool = False,
 ) -> TrainingProfile:
     """Build a validated, serializable :class:`TrainingProfile` for D3 1v1.
 
@@ -251,7 +258,7 @@ def build_d3_profile(
     if obs_transform is not None:
         obs_spec = obs_transform(obs_spec if obs_spec is not None else make_obs_profile("nexto"))
     reward_spec = build_d3_reward_spec().to_dict()
-    reset_spec = build_d3_reset_spec().to_dict()
+    reset_spec = build_d3_reset_spec(kickoff_only).to_dict()
 
     profile_dict: dict[str, Any] = {
         "version": 1,

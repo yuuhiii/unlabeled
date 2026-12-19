@@ -634,6 +634,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="CUDA-graph the rollout policy step and the PPO loss (needs --compile)")
     p.add_argument("--checkpoint-dir", default="checkpoints/d3_1v1")
     p.add_argument("--resume", default=None, help="Path to .pt checkpoint to resume from (or 'auto')")
+    p.add_argument("--init-weights", default=None,
+                   help="Start a fresh run from this checkpoint's network weights only (no optimizer, "
+                        "stage, pool or step count); ignored when --resume finds a checkpoint")
+    p.add_argument("--kickoff-only", action="store_true",
+                   help="Every training episode starts at a kickoff (kickoff specialist runs)")
+    p.add_argument("--max-episode-steps", type=int, default=900,
+                   help="Truncate training episodes after this many decision steps (900 = 60 s)")
     p.add_argument("--eval-interval", type=int, default=25)
     p.add_argument("--save-interval", type=int, default=25)
     p.add_argument("--log-interval", type=int, default=1)
@@ -704,6 +711,8 @@ def main(argv: list[str] | None = None) -> None:
         n_blocks=args.n_blocks,
         checkpoint_dir=str(ckpt_dir),
         with_state=args.rewards is not None,
+        max_episode_steps=args.max_episode_steps,
+        kickoff_only=args.kickoff_only,
     )
     profile.save(ckpt_dir / "profile.json")
 
@@ -758,6 +767,11 @@ def main(argv: list[str] | None = None) -> None:
         prev_snapshot = copy.deepcopy(model).eval()
         resumed_extra = ckpt
         print(f"[resume] loaded {resume_path} at update={start_update - 1}, steps={total_agent_steps:,}")
+    elif args.init_weights:
+        ckpt = torch.load(args.init_weights, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state_dict"])
+        prev_snapshot = copy.deepcopy(model).eval()
+        print(f"[init] network weights from {args.init_weights} (update {ckpt.get('update', '?')}); fresh run")
 
     train_model: Any = CompiledPolicy(model, cudagraphs=args.cudagraphs) if args.compile else model
     schedule = build_d3_schedule(args.updates)
