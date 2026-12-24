@@ -53,7 +53,7 @@ def rollout(env, model, buf, amp, tm: Timer) -> None:
     for t in range(buf.t_steps):
         tm.start("rollout: obs copy + pack")
         buf.q[t].copy_(cur["q"])
-        buf.kvp[t].copy_(td.pack_kv(cur["kv"]))
+        buf.kvp[t].copy_(td._obs_kvp(cur))
         tm.stop()
         tm.start("rollout: policy forward + sample")
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp):

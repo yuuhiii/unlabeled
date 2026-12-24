@@ -23,6 +23,7 @@ import math
 import os
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from python.d3_dribble_profile import REWARD_TERM_NAMES, build_d3_profile, build_d3_schedule
+from python.d3_dribble_profile import (
+    OBS_PROFILE_CHOICES,
+    REWARD_TERM_NAMES,
+    build_d3_profile,
+    build_d3_schedule,
+)
 from python.rl_arch import (
     ACTION_DIM_90,
     NEXTO_KV_DIM,
@@ -67,15 +73,23 @@ def _extract_nexto_kinematics(
     Returns ``(car_pos, ball_pos, ball_vel, car_ball_dist, on_ground, boost)``
     each with leading shape ``[N, 2, ...]`` in each seat's team-mirrored frame
     (own goal at ``y = -5120``, opponent goal at ``y = +5120``).
+
+    ``kv`` may be native packed ``[..., 242]`` or legacy full ``[..., 37, 24]``.
     """
     car_pos = q[..., 5:8] * 2300.0
     fwd = q[..., 11:14]
     on_ground = q[..., 22] > 0.5
     boost = q[..., 20] * 100.0
 
-    # Ball token is always kv[:, :, 2] in yaw-local frame (theta = atan2(fwd.x, fwd.y)).
-    ball_rel_yaw = kv[..., 2, 5:8] * 2300.0
-    ball_vel_yaw = kv[..., 2, 8:11] * 2300.0
+    # Ball token is token 2 in yaw-local frame (theta = atan2(fwd.x, fwd.y));
+    # packed kvp starts with the 3 full 24-float tokens flattened.
+    ball_token = (
+        kv[..., 2 * NEXTO_KV_DIM : 3 * NEXTO_KV_DIM]
+        if kv.shape[-1] == PACKED_KV_DIM
+        else kv[..., 2, :]
+    )
+    ball_rel_yaw = ball_token[..., 5:8] * 2300.0
+    ball_vel_yaw = ball_token[..., 8:11] * 2300.0
     car_ball_dist = torch.linalg.vector_norm(ball_rel_yaw, dim=-1)
 
     theta = torch.atan2(fwd[..., 0], fwd[..., 1])
@@ -99,6 +113,10 @@ def _extract_nexto_kinematics(
 # Rollout obs are stored in fp16: half the gather/cast traffic in PPO, and the
 # policy acts on the same rounded obs it later trains on, so ratios stay exact.
 OBS_DTYPE = torch.float16
+# Upper bound on truncated rows whose terminal value is bootstrapped per step.
+# Beyond this (practically impossible at N=32k/64k), overflow rows fall back to
+# the next step's (post-reset) value in the shifted bootstrap below.
+TERMINAL_BOOTSTRAP_CAP = 4096
 
 
 class CompiledPolicy:
@@ -110,6 +128,8 @@ class CompiledPolicy:
         self.cudagraphs = cudagraphs
         hot = "reduce-overhead" if cudagraphs else None
         self.act_and_value = torch.compile(model.act_and_value, mode=hot)
+        self.value_only = torch.compile(model.forward_value)
+        self.forward_value = self.value_only
         self.value = torch.compile(model.value)
         self.evaluate_actions_and_value = torch.compile(model.evaluate_actions_and_value)
         self._ppo_loss: Any = None
@@ -135,14 +155,38 @@ class CompiledPolicy:
 class SnapshotActor:
     """``act(q, kv)`` for a frozen past StrikerNet driving opponent seats."""
 
-    def __init__(self, model: StrikerNet, amp_dtype: torch.dtype | None) -> None:
+    def __init__(
+        self, model: StrikerNet, amp_dtype: torch.dtype | None, *, compile: bool = True
+    ) -> None:
         self.model = model
         self.amp_dtype = amp_dtype
+        self._actor_logits = getattr(model, "actor_logits", None)
+        self._compiled_actor_logits: Any = None
+        if callable(self._actor_logits) and compile:
+            self._compiled_actor_logits = torch.compile(self._actor_logits, dynamic=False)
 
     @torch.no_grad()
     def act(self, q: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
+        """Act from legacy full ``kv [B,37,24]`` or native packed ``kvp [B,242]``."""
+        logits_fn = self._compiled_actor_logits or self._actor_logits
+        if callable(logits_fn):
+            q = q.reshape(-1, NEXTO_Q_DIM).float()
+            if kv.shape[-1] == PACKED_KV_DIM:
+                kvp = kv.reshape(-1, PACKED_KV_DIM).float()
+            else:
+                kvp = pack_kv(kv.reshape(-1, NEXTO_KV_TOKENS, NEXTO_KV_DIM)).float()
+            with torch.autocast("cuda", enabled=self.amp_dtype is not None, dtype=self.amp_dtype or torch.float32):
+                logits = logits_fn({"q": q, "kvp": kvp})
+                logp_all = F.log_softmax(logits.float(), dim=-1)
+                u = torch.rand_like(logp_all).clamp_(1e-20, 1.0)
+                return (logp_all - torch.log(-torch.log(u))).argmax(dim=-1)
+        obs = (
+            {"q": q.float(), "kvp": kv.float()}
+            if kv.shape[-1] == PACKED_KV_DIM
+            else {"q": q.float(), "kv": kv.float()}
+        )
         with torch.autocast("cuda", enabled=self.amp_dtype is not None, dtype=self.amp_dtype or torch.float32):
-            return self.model.act_and_value({"q": q.float(), "kv": kv.float()})[0]
+            return self.model.act_and_value(obs)[0]
 
 
 class PyRewards:
@@ -177,6 +221,8 @@ class RolloutStorage:
         self.values = torch.empty((t_steps, n_envs, 2), **f32)
         self.rewards = torch.empty((t_steps, n_envs, 2), **f32)
         self.next_values = torch.empty((t_steps, n_envs, 2), **f32)
+        self.terminal_covered = torch.zeros((t_steps, n_envs, 2), dtype=torch.bool, device=device)
+        self.terminal_overflow = torch.zeros((), dtype=torch.int64, device=device)
         self.terminated = torch.empty((t_steps, n_envs), **u8)
         self.truncated = torch.empty((t_steps, n_envs), **u8)
         # +1 blue scored, -1 orange scored, 0 no goal (needs the "state" obs output)
@@ -196,18 +242,52 @@ class RolloutStorage:
 
 
 def _seat_obs(obs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Per-seat policy obs: native packed ``kvp`` when present, else legacy full ``kv``."""
     q = obs["q"]
-    kv = obs["kv"]
     n = q.shape[0]
+    kvp = obs.get("kvp")
+    if kvp is not None:
+        return {
+            "q": q.reshape(n * 2, NEXTO_Q_DIM).float(),
+            "kvp": kvp.reshape(n * 2, PACKED_KV_DIM).float(),
+        }
+    kv = obs["kv"]
     return {
         "q": q.reshape(n * 2, NEXTO_Q_DIM).float(),
         "kv": kv.reshape(n * 2, NEXTO_KV_TOKENS, NEXTO_KV_DIM).float(),
     }
 
 
+def _obs_kvp(obs: dict[str, torch.Tensor]) -> torch.Tensor:
+    """Packed kv ``[N,2,242]``: native ``kvp`` view directly, or legacy ``kv`` via pack_kv."""
+    kvp = obs.get("kvp")
+    if kvp is not None:
+        return kvp
+    return pack_kv(obs["kv"])
+
+
 def _packed_seat_obs(q: torch.Tensor, kvp: torch.Tensor) -> dict[str, torch.Tensor]:
     n = q.shape[0]
     return {"q": q.reshape(n * 2, NEXTO_Q_DIM).float(), "kvp": kvp.reshape(n * 2, PACKED_KV_DIM).float()}
+
+
+def _rounded_packed_seat_obs(obs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    q = obs["q"].reshape(-1, NEXTO_Q_DIM).to(OBS_DTYPE).float()
+    kvp = obs.get("kvp")
+    if kvp is not None:
+        kvp = kvp.reshape(-1, PACKED_KV_DIM).to(OBS_DTYPE).float()
+    else:
+        kv = obs["kv"].reshape(-1, NEXTO_KV_TOKENS, NEXTO_KV_DIM)
+        kvp = pack_kv(kv).to(OBS_DTYPE).float()
+    return {"q": q, "kvp": kvp}
+
+
+def _has_terminal_obs(obs: Any) -> bool:
+    return (
+        isinstance(obs, Mapping)
+        and obs.get("q") is not None
+        and (obs.get("kv") is not None or obs.get("kvp") is not None)
+    )
 
 
 def ppo_minibatch_loss(
@@ -260,13 +340,32 @@ def collect_rollout_fast(
     """Collect rollout in a single actor-critic pass per step (zero host syncs)."""
     model.eval()
     n = env.count
+    total_rows = n * 2
     use_amp = amp_dtype is not None
     cur_obs = env.obs
+    buf.terminal_overflow.zero_()
+
+    collect_final = bool(getattr(env, "collect_final_obs", False))
+    value_fn = getattr(model, "value_only", None)
+    if value_fn is None:
+        value_fn = getattr(model, "forward_value", None)
+    fast_terminal = collect_final and value_fn is not None
+    legacy_terminal = collect_final and value_fn is None
+    if fast_terminal:
+        k_rows = min(TERMINAL_BOOTSTRAP_CAP, total_rows)
+        all_rows = k_rows >= total_rows
+        row_ids = (
+            torch.arange(total_rows, device=buf.actions.device, dtype=torch.int64)
+            if all_rows else None
+        )
 
     graphed = getattr(model, "cudagraphs", False)
     for t in range(buf.t_steps):
+        cur_kvp = _obs_kvp(cur_obs)
+        # Native packed obs has only q+kvp; legacy nexto keeps full kv for callers/tests.
+        cur_kv = cur_obs.get("kv", cur_kvp)
         buf.q[t].copy_(cur_obs["q"])
-        buf.kvp[t].copy_(pack_kv(cur_obs["kv"]))
+        buf.kvp[t].copy_(cur_kvp)
 
         if graphed:
             torch.compiler.cudagraph_mark_step_begin()
@@ -278,7 +377,7 @@ def collect_rollout_fast(
             if hasattr(opp, "act_obs"):
                 act_2d[lo:hi, 1] = opp.act_obs(cur_obs, lo, hi)
             else:
-                act_2d[lo:hi, 1] = opp.act(cur_obs["q"][lo:hi, 1], cur_obs["kv"][lo:hi, 1])
+                act_2d[lo:hi, 1] = opp.act(cur_obs["q"][lo:hi, 1], cur_kv[lo:hi, 1])
         for lo, hi, opp in opponents or ():
             if hasattr(opp, "observe"):
                 opp.observe(act_2d[lo:hi])
@@ -310,21 +409,57 @@ def collect_rollout_fast(
                 opp.reset_where(out.done[lo:hi])
 
         cur_obs = out.obs
-        # V(terminal_obs) only matters for truncated rows, which are rare;
-        # one host sync per step is far cheaper than a full extra forward.
-        buf.next_values[t].zero_()
-        if env.collect_final_obs and bool(out.truncated.any()):
-            with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
-                v_term = model.value(_seat_obs(env.terminal_obs)).reshape(n, 2)
-            buf.next_values[t].copy_(v_term)
+        if fast_terminal:
+            # Device-only fixed-capacity gather: no host sync, critic-only forward
+            # on at most K truncated rows, scatter values for selected rows.
+            cover = buf.terminal_covered[t].view(-1)
+            cover.zero_()
+            t_obs = getattr(env, "terminal_obs", None)
+            if _has_terminal_obs(t_obs):
+                scores = out.truncated.reshape(n, 1).to(torch.float32).expand(n, 2).reshape(-1)
+                if all_rows:
+                    sel = row_ids
+                    sel_scores = scores
+                else:
+                    sel_scores, sel = torch.topk(scores, k_rows, largest=True, sorted=False)
+                covered = sel_scores.sum().to(torch.int64)
+                buf.terminal_overflow.add_(scores.sum().to(torch.int64) - covered)
+                q_term = t_obs["q"].reshape(total_rows, NEXTO_Q_DIM)
+                kvp_term = t_obs.get("kvp")
+                if kvp_term is not None:
+                    kvp_sel = kvp_term.reshape(total_rows, PACKED_KV_DIM).index_select(0, sel).float()
+                else:
+                    kv_term = t_obs["kv"].reshape(total_rows, NEXTO_KV_TOKENS, NEXTO_KV_DIM)
+                    kvp_sel = pack_kv(kv_term.index_select(0, sel)).float()
+                term_obs = {
+                    "q": q_term.index_select(0, sel).float(),
+                    "kvp": kvp_sel,
+                }
+                with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
+                    v_term = value_fn(term_obs).reshape(-1).float()
+                buf.next_values[t].view(-1).index_copy_(0, sel, v_term)
+                cover.index_copy_(0, sel, sel_scores.to(torch.bool))
+        elif legacy_terminal:
+            # Fallback for models without a critic-only/packed value method.
+            buf.next_values[t].zero_()
+            buf.terminal_covered[t].zero_()
+            t_obs = getattr(env, "terminal_obs", None)
+            if _has_terminal_obs(t_obs) and bool(out.truncated.any()):
+                with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
+                    v_term = model.value(_seat_obs(t_obs)).reshape(n, 2)
+                buf.next_values[t].copy_(v_term)
+                buf.terminal_covered[t].fill_(True)
 
     # Bootstrap from the next step's value (already computed by act_and_value),
-    # except truncated rows, which keep V(terminal_obs) from above.
+    # except truncated rows covered above, which keep V(terminal_obs).
     with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
-        v_last = model.value(_seat_obs(_rounded(cur_obs))).reshape(n, 2)
+        if value_fn is not None:
+            v_last = value_fn(_rounded_packed_seat_obs(cur_obs)).reshape(n, 2).float()
+        else:
+            v_last = model.value(_seat_obs(_rounded(cur_obs))).reshape(n, 2)
     shifted = torch.cat((buf.values[1:], v_last.float().unsqueeze(0)), dim=0)
-    trunc = buf.truncated.bool().unsqueeze(-1) & env.collect_final_obs
-    buf.next_values.copy_(torch.where(trunc, buf.next_values, shifted))
+    use_terminal = buf.truncated.bool().unsqueeze(-1) & buf.terminal_covered
+    buf.next_values.copy_(torch.where(use_terminal, buf.next_values, shifted))
 
 
 def ppo_update_fast(
@@ -462,7 +597,7 @@ def evaluate_policy(
     for _ in range(steps):
         obs = eval_env.obs
         car_pos, ball_pos, ball_vel, dist, on_ground, _ = _extract_nexto_kinematics(
-            obs["q"], obs["kv"]
+            obs["q"], _obs_kvp(obs)
         )
 
         # Ground dribble: on ground, ball close & elevated onto roof/hood
@@ -513,8 +648,12 @@ def evaluate_policy(
                 act, _, _ = model.act_and_value(_seat_obs(obs), deterministic=False)
                 act_2d = act.reshape(n, 2).contiguous()
             else:
-                blue_obs = {"q": obs["q"][:, 0], "kv": obs["kv"][:, 0]}
-                orange_obs = {"q": obs["q"][:, 1], "kv": obs["kv"][:, 1]}
+                if "kvp" in obs:
+                    blue_obs = {"q": obs["q"][:, 0], "kvp": obs["kvp"][:, 0]}
+                    orange_obs = {"q": obs["q"][:, 1], "kvp": obs["kvp"][:, 1]}
+                else:
+                    blue_obs = {"q": obs["q"][:, 0], "kv": obs["kv"][:, 0]}
+                    orange_obs = {"q": obs["q"][:, 1], "kv": obs["kv"][:, 1]}
                 act_b, _, _ = model.act_and_value(blue_obs, deterministic=False)
                 if hasattr(opponent, "act_obs"):
                     act_o = opponent.act_obs(obs, 0, n)
@@ -597,6 +736,9 @@ def _save_checkpoint(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train Diamond 3 1v1 StrikerNet bot.")
     p.add_argument("--soccar", default="collision_meshes/soccar")
+    p.add_argument("--obs-profile", choices=OBS_PROFILE_CHOICES, default="auto",
+                   help="auto = native nexto_packed when available else legacy nexto; "
+                        "nexto keeps full kv for A/B")
     p.add_argument("--count", type=int, default=32768, help="Parallel training arenas N")
     p.add_argument("--eval-count", type=int, default=256, help="Parallel eval arenas")
     p.add_argument("--rollout-steps", type=int, default=None, help="Steps per arena per update (32; 64 with --high-vram)")
@@ -713,6 +855,7 @@ def main(argv: list[str] | None = None) -> None:
         with_state=args.rewards is not None,
         max_episode_steps=args.max_episode_steps,
         kickoff_only=args.kickoff_only,
+        obs_profile=args.obs_profile,
     )
     profile.save(ckpt_dir / "profile.json")
 
@@ -728,6 +871,7 @@ def main(argv: list[str] | None = None) -> None:
         d_model=args.d_model,
         d_pad=args.d_pad,
         n_blocks=args.n_blocks,
+        obs_profile=args.obs_profile,
     )
     eval_env = RLTrainEnv.from_profile(eval_profile)
     # Match-focused eval mix (kickoff + aerial + backboard + slow_ball + corner + roof_ball)
@@ -800,6 +944,7 @@ def main(argv: list[str] | None = None) -> None:
     print(f"[opponents] Nexto drives orange in {n_nexto}, ? in {n_qm}, past snapshots in {n_pool}, "
           f"self-play in {env.count - n_nexto - n_qm - n_pool} of {env.count} arenas")
     pool = OpponentPool(capacity=args.pool_size)
+    snap_actors: dict[int, SnapshotActor] = {}
     if "pool" in resumed_extra:
         pool.load_state_dict(resumed_extra["pool"], lambda: copy.deepcopy(model))
     rng = random.Random(args.seed)
@@ -887,11 +1032,24 @@ def main(argv: list[str] | None = None) -> None:
             snap = pool.pick(rng)
             opp_model = snap.model if snap is not None else (prev_snapshot or getattr(train_model, "_orig_mod", train_model))
             lo = n_nexto + n_qm
-            opponents.append((lo, lo + n_pool, SnapshotActor(opp_model, amp_dtype)))
+            actor = snap_actors.get(id(opp_model))
+            if actor is None or actor.model is not opp_model:
+                actor = SnapshotActor(opp_model, amp_dtype, compile=args.compile)
+                snap_actors[id(opp_model)] = actor
+            live_ids = {id(s.model) for s in pool.snapshots}
+            live_ids.add(id(opp_model))
+            for key in list(snap_actors):
+                if key not in live_ids:
+                    del snap_actors[key]
+            opponents.append((lo, lo + n_pool, actor))
         if slide is not None:
             slide.set_update(update)
         collect_rollout_fast(env, train_model, buf, amp_dtype, py_rewards, opponents, args.reward_scale,
                              smoothness, slide)
+        terminal_overflow = int(buf.terminal_overflow.item())
+        if terminal_overflow:
+            print(f"[terminal-bootstrap] update={update} overflow_seats={terminal_overflow} "
+                  f"cap={TERMINAL_BOOTSTRAP_CAP} -> shifted post-reset value")
         raw_rew_mean = buf.rewards.mean().item()
         if normalizer is not None:
             normalizer.normalize_(buf.rewards, buf.terminated.bool() | buf.truncated.bool())
@@ -957,7 +1115,8 @@ def main(argv: list[str] | None = None) -> None:
                 ret_std=normalizer.std.item() if normalizer is not None else None,
                 lr=optimizer.param_groups[0]["lr"], stage=stages.stage_name, elo=pool.learner_elo,
                 reward_terms=reward_terms, steer_change=steer_change, slide_bonus=slide_bonus,
-                handbrake_pct=handbrake_pct, boost_pct=boost_pct, **live_goals,
+                handbrake_pct=handbrake_pct, boost_pct=boost_pct, terminal_overflow=terminal_overflow,
+                **live_goals,
             )
 
         do_eval = (update % args.eval_interval == 0) or (update == args.updates)

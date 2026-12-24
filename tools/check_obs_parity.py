@@ -61,8 +61,10 @@ def arena_from_raw(blue_seat_row: np.ndarray) -> no.ArenaObs:
 
 
 def make_env(args, obs_profile: str | None) -> RLTrainEnv:
+    # This checker compares the full legacy ``kv [37,24]`` against the CPU mirror;
+    # the trainer's packed profile is covered by the packed parity check instead.
     profile = build_d3_profile(soccar_dir=args.soccar, count=args.count,
-                               ticks=8, seed=args.seed)
+                               ticks=8, seed=args.seed, obs_profile="nexto")
     if obs_profile is None:
         return RLTrainEnv.from_profile(profile)
     return RLTrainEnv.from_profile(profile, obs_profile=obs_profile)

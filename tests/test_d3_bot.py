@@ -203,6 +203,23 @@ class StrikerNetTest(unittest.TestCase):
         torch.testing.assert_close(full[0], packed[0], atol=0, rtol=0)
         torch.testing.assert_close(full[1], packed[1], atol=0, rtol=0)
 
+    def test_unpack_kv_rebuilds_nexto_schema_from_packed(self):
+        import torch
+        from rl_arch import PAD_FIELDS, pack_kv, unpack_kv
+
+        torch.manual_seed(9)
+        kv = torch.zeros(4, 37, 24)
+        kv[:, :3] = torch.randn(4, 3, 24)
+        kv[:, 3:, 4] = 1.0
+        for field in PAD_FIELDS:
+            kv[:, 3:, field] = torch.randn(4, 34)
+        kvp = pack_kv(kv)
+        self.assertEqual(tuple(kvp.shape), (4, 242))
+        rebuilt = unpack_kv(kvp)
+        torch.testing.assert_close(rebuilt, kv, atol=0, rtol=0)
+        torch.testing.assert_close(pack_kv(rebuilt), kvp, atol=0, rtol=0)
+        torch.testing.assert_close(unpack_kv(kvp[0]), kv[0], atol=0, rtol=0)
+
     def test_fast_logp_entropy_match_categorical(self):
         import torch
         from torch.distributions import Categorical

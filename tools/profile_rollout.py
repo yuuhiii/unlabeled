@@ -28,6 +28,23 @@ def _events() -> tuple[torch.cuda.Event, torch.cuda.Event]:
     return torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
 
 
+def _copy_rollout_obs(buf: td.RolloutStorage, t: int, obs: dict[str, torch.Tensor]) -> None:
+    """Copy obs into fp16 rollout slot ``t``: native packed ``kvp`` or legacy ``kv`` fallback."""
+    buf.q[t].copy_(obs["q"])
+    buf.kvp[t].copy_(td._obs_kvp(obs))
+
+
+def _packed_train_batch(
+    batch: int, device: torch.device | str = "cuda"
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Synthetic packed PPO minibatch: ``q [B,32]``, ``kvp [B,242]``, ``actions [B]``."""
+    q = torch.randn(batch, td.NEXTO_Q_DIM, device=device)
+    kvp = torch.randn(batch, td.PACKED_KV_DIM, device=device)
+    kvp[:, 0] = 1.0  # slot 0 is self, as in real Nexto batches
+    act = torch.randint(0, 90, (batch,), device=device)
+    return q, kvp, act
+
+
 def profile_rollout(args, count: int, model) -> dict[str, float]:
     env = RLTrainEnv.from_profile(
         build_d3_profile(soccar_dir=args.soccar, count=count, ticks=8, seed=1))
@@ -37,11 +54,10 @@ def profile_rollout(args, count: int, model) -> dict[str, float]:
         marks = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
         obs = env.obs
         marks[0].record()
-        buf.q[0].copy_(obs["q"])
-        buf.kv[0].copy_(obs["kv"])
+        _copy_rollout_obs(buf, 0, obs)
         marks[1].record()
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-            actions, _, _ = model.act_and_value(td._seat_obs({"q": buf.q[0], "kv": buf.kv[0]}))
+            actions, _, _ = model.act_and_value(td._packed_seat_obs(buf.q[0], buf.kvp[0]))
         marks[2].record()
         env.step(actions.reshape(count, 2).contiguous())
         marks[3].record()
@@ -57,15 +73,12 @@ def profile_rollout(args, count: int, model) -> dict[str, float]:
 
 
 def profile_train_step(model, opt, batch: int) -> float:
-    q = torch.randn(batch, td.NEXTO_Q_DIM, device="cuda")
-    kv = torch.randn(batch, td.NEXTO_KV_TOKENS, td.NEXTO_KV_DIM, device="cuda")
-    kv[:, 0, 0] = 1.0
-    act = torch.randint(0, 90, (batch,), device="cuda")
+    q, kvp, act = _packed_train_batch(batch, "cuda")
     start, end = _events()
 
     def step():
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            logp, ent, val = model.evaluate_actions_and_value({"q": q, "kv": kv}, act)
+            logp, ent, val = model.evaluate_actions_and_value({"q": q, "kvp": kvp}, act)
             loss = -logp.mean() + val.float().pow(2).mean() - 0.01 * ent.mean()
         opt.zero_grad(set_to_none=True)
         loss.backward()

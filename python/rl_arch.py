@@ -26,6 +26,8 @@ __all__ = [
     "build_action_table_90",
     "StrikerNet",
     "build_striker_net",
+    "pack_kv",
+    "unpack_kv",
 ]
 
 ACTION_DIM_90 = 90
@@ -44,6 +46,23 @@ def pack_kv(kv: torch.Tensor) -> torch.Tensor:
     toks = kv[..., :3, :].flatten(-2)
     pads = kv[..., 3:NEXTO_KV_TOKENS, PAD_FIELDS].flatten(-2)
     return torch.cat((toks, pads), dim=-1)
+
+
+def unpack_kv(kvp: torch.Tensor) -> torch.Tensor:
+    """``[..., 242] -> [..., 37, 24]``: inverse of :func:`pack_kv` on Nexto's schema.
+
+    Only the 34 pad rows drop fields; the Nexto profile writes them as static
+    zeros except field 4 == 1, so rebuilding those constants restores the full
+    ``kv`` tensor bit-exactly for observers such as the Nexto TorchScript actor.
+    """
+    lead = kvp.shape[:-1]
+    out = kvp.new_zeros((*lead, NEXTO_KV_TOKENS, NEXTO_KV_DIM))
+    toks = kvp[..., : 3 * NEXTO_KV_DIM].reshape(*lead, 3, NEXTO_KV_DIM)
+    pads = kvp[..., 3 * NEXTO_KV_DIM :].reshape(*lead, NUM_PADS, len(PAD_FIELDS))
+    out[..., :3, :] = toks
+    out[..., 3:, 4] = 1.0
+    out[..., 3:, PAD_FIELDS] = pads
+    return out
 
 
 def build_nexto_action_table() -> np.ndarray:
@@ -336,9 +355,45 @@ class StrikerNet(nn.Module):
         logits, _ = self.forward_all(obs)
         return Categorical(logits=logits.float())
 
+    def actor_logits(self, obs: Mapping[str, torch.Tensor] | torch.Tensor) -> torch.Tensor:
+        """Actor-only forward: ``logits [B, A]`` without running the critic."""
+        core_feat, pads = self._features(obs)
+        h = self.fuse(torch.cat((self.core_in(core_feat), self.pad_in(pads)), dim=-1))
+        for blk in self.actor_blocks:
+            h = blk(h)
+        return self.actor_head(self.actor_norm(h))
+
+    def act_only(
+        self,
+        obs: Mapping[str, torch.Tensor] | torch.Tensor,
+        *,
+        deterministic: bool = False,
+    ) -> torch.Tensor:
+        """Eager actor-only sampling helper (Gumbel-max matches ``act_and_value``)."""
+        logp_all = F.log_softmax(self.actor_logits(obs).float(), dim=-1)
+        if deterministic:
+            return logp_all.argmax(dim=-1)
+        u = torch.rand_like(logp_all).clamp_(1e-20, 1.0)
+        return (logp_all - torch.log(-torch.log(u))).argmax(dim=-1)
+
     def value(self, obs: Mapping[str, torch.Tensor] | torch.Tensor) -> torch.Tensor:
         _, val = self.forward_all(obs)
         return val.float()
+
+    def forward_value(
+        self, obs: Mapping[str, torch.Tensor] | torch.Tensor
+    ) -> torch.Tensor:
+        """Critic-only forward: ``value [B]`` without running actor blocks or heads."""
+        core_feat, pads = self._features(obs)
+        if self.critic_d_model > 0:
+            hc = self.critic_fuse(
+                torch.cat((self.critic_core_in(core_feat), self.critic_pad_in(pads)), dim=-1)
+            )
+        else:
+            hc = self.fuse(torch.cat((self.core_in(core_feat), self.pad_in(pads)), dim=-1))
+        for blk in self.critic_blocks:
+            hc = blk(hc)
+        return self.critic_head(self.critic_norm(hc)).squeeze(-1).float()
 
     def act_and_value(
         self,

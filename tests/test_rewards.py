@@ -134,6 +134,114 @@ class StackTest(unittest.TestCase):
         b = s.step(prev, cur, term, trunc)
         torch.testing.assert_close(a, b)
 
+    def test_pruned_matches_full_evaluation_across_stages_and_breakdown(self):
+        s = RewardStack.from_toml(ROOT / "configs" / "rewards_d3.toml")
+        torch.manual_seed(1)
+        prev, cur = blank(24), blank(24) + torch.randn(24, 2, STATE_DIM) * 50
+        term = torch.zeros(24)
+        term[3] = 1.0
+        trunc = torch.zeros(24, dtype=torch.bool)
+        for stage in (None, "score", "outplay"):
+            if stage is not None:
+                self.assertTrue(s.set_stage(stage))
+            c = RewardContext(prev, cur, term, trunc)
+            raw = s.raw_values(c)
+            weighted_ref = raw * s.weights.view(-1, 1, 1)
+            total_ref = weighted_ref.sum(dim=0)
+            means_ref = weighted_ref.mean(dim=(1, 2))
+            total = s.step(prev, cur, term, trunc)
+            torch.testing.assert_close(total, total_ref)
+            parts = s.pop_breakdown()
+            self.assertEqual(list(parts.keys()), s.labels)
+            for label, got, want, w in zip(s.labels, parts.values(), means_ref.tolist(), s.weights.tolist()):
+                self.assertEqual(got, want if w != 0.0 else 0.0, label)
+            call_total = s(c)
+            torch.testing.assert_close(call_total, total_ref)
+            self.assertEqual(s.pop_breakdown(), parts)
+
+    def test_zero_weight_terms_are_not_evaluated_and_weight_edits_are_live(self):
+        s = self._stack([{"reward": "constant", "weight": 2.0},
+                         {"reward": "constant", "label": "off", "weight": 0.0}])
+        self.assertEqual(s.active_mask, (True, False))
+
+        def boom(_ctx):
+            raise AssertionError("zero-weight term was evaluated")
+
+        s.terms[1].value = boom
+        torch.testing.assert_close(s(ctx(blank(3), blank(3))), torch.full((3, 2), 2.0))
+        torch.testing.assert_close(
+            s.step(blank(3), blank(3), torch.zeros(3), torch.zeros(3, dtype=torch.bool)),
+            torch.full((3, 2), 2.0),
+        )
+        self.assertEqual(s.pop_breakdown(), {"constant": 2.0, "off": 0.0})
+
+        s.stages["on"] = {"off": 1.0}
+        self.assertTrue(s.set_stage("on"))
+        self.assertEqual(s.active_mask, (True, True))
+        with self.assertRaises(AssertionError):
+            s(ctx(blank(3), blank(3)))
+        s.terms[1].value = lambda _ctx: torch.full((3, 2), 5.0)
+        torch.testing.assert_close(s(ctx(blank(3), blank(3))), torch.full((3, 2), 7.0))
+        s.pop_breakdown()
+
+        s.weights[0] = 0.0
+        # Direct tensor mutations also refresh the host mask on the next step/call.
+        torch.testing.assert_close(s(ctx(blank(3), blank(3))), torch.full((3, 2), 5.0))
+        self.assertEqual(s.active_mask, (False, True))
+        s.weights[0] = 2.0
+        s.weights[1] = 0.0
+        torch.testing.assert_close(s(ctx(blank(3), blank(3))), torch.full((3, 2), 2.0))
+        self.assertEqual(s.active_mask, (True, False))
+
+    def test_all_zero_weights_short_circuit_without_evaluating_terms(self):
+        s = self._stack([{"reward": "constant", "weight": 0.0},
+                         {"reward": "constant", "label": "c2", "weight": 0.0}])
+
+        def boom(_ctx):
+            raise AssertionError("zero-weight term was evaluated")
+
+        s.terms[0].value = boom
+        s.terms[1].value = boom
+        r = s(ctx(blank(4), blank(4)))
+        torch.testing.assert_close(r, torch.zeros(4, 2))
+        self.assertEqual(s.pop_breakdown(), {"constant": 0.0, "c2": 0.0})
+        r2 = s.step(blank(4), blank(4), torch.zeros(4), torch.zeros(4, dtype=torch.bool))
+        torch.testing.assert_close(r2, torch.zeros(4, 2))
+        self.assertEqual(s.pop_breakdown(), {"constant": 0.0, "c2": 0.0})
+
+    def test_low_precision_weights_keep_breakdown_dtype(self):
+        for dtype in (torch.float16, torch.bfloat16):
+            s = self._stack([{"reward": "constant", "weight": 2.0},
+                             {"reward": "constant", "label": "off", "weight": 0.0}])
+            s.weights = s.weights.to(dtype)
+            r = s.step(blank(3), blank(3), torch.zeros(3), torch.zeros(3, dtype=torch.bool))
+            torch.testing.assert_close(r, torch.full((3, 2), 2.0))
+            parts = s.pop_breakdown()
+            self.assertEqual(list(parts.keys()), ["constant", "off"])
+            self.assertAlmostEqual(parts["constant"], 2.0, places=2)
+            self.assertEqual(parts["off"], 0.0)
+            r2 = s(ctx(blank(3), blank(3)))
+            torch.testing.assert_close(r2, torch.full((3, 2), 2.0))
+            parts2 = s.pop_breakdown()
+            self.assertAlmostEqual(parts2["constant"], 2.0, places=2)
+
+    def test_replacing_term_entries_rebuilds_cached_closures(self):
+        from python.rewards.stack import Term as StackTerm
+
+        s = self._stack([{"reward": "constant", "weight": 2.0}])
+        torch.testing.assert_close(s(ctx(blank(2), blank(2))), torch.full((2, 2), 2.0))
+        s.pop_breakdown()
+        s.terms[0] = StackTerm(
+            label="constant", reward="constant", weight=2.0, params={},
+            ops=[lambda r, _ctx: r * 5.0], potential=None,
+        )
+        self.assertEqual(s.active_mask, (True,))
+        torch.testing.assert_close(s(ctx(blank(2), blank(2))), torch.full((2, 2), 10.0))
+        self.assertAlmostEqual(s.pop_breakdown()["constant"], 10.0)
+        r = s.step(blank(2), blank(2), torch.zeros(2), torch.zeros(2, dtype=torch.bool))
+        torch.testing.assert_close(r, torch.full((2, 2), 10.0))
+        self.assertAlmostEqual(s.pop_breakdown()["constant"], 10.0)
+
     def test_shipped_config_loads(self):
         s = RewardStack.from_toml(ROOT / "configs" / "rewards_d3.toml")
         self.assertFalse(s.device_rewards)
@@ -337,6 +445,23 @@ class StateSpecTest(unittest.TestCase):
         sec = spec["sections"][-1]
         self.assertTrue(sec["team_mirror"])
         self.assertEqual(sec["frame"], "team_mirror")  # lowering rejects world+mirror
+
+    def test_state_output_augments_packed_profile_when_available(self):
+        from python.rl_schema import ObsSpec, make_obs_profile
+        try:
+            base = make_obs_profile("nexto_packed")
+        except ValueError:
+            self.skipTest("nexto_packed built-in obs profile not in this schema build")
+        spec = with_state_output(base)
+        ObsSpec.from_dict(spec)
+        self.assertEqual([o["name"] for o in spec["outputs"]], ["q", "kvp", "state"])
+        self.assertEqual(len(base["outputs"]), 2)
+        self.assertEqual(spec["outputs"][0], base["outputs"][0])
+        self.assertEqual(spec["outputs"][1], base["outputs"][1])
+        self.assertEqual(spec["outputs"][2]["shape"]["sizes"], [2, STATE_DIM])
+        sec = spec["sections"][-1]
+        self.assertTrue(sec["team_mirror"])
+        self.assertEqual(sec["frame"], "team_mirror")
 
 
 if __name__ == "__main__":

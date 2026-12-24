@@ -1,9 +1,11 @@
 """Nexto (Rolv-Arild/Necto, rlbot-support/Nexto) as a batched GPU opponent.
 
-Our ``nexto`` obs profile emits Nexto's own observation layout for 1v1 (players,
+The ``nexto`` obs profile emits Nexto's own observation layout for 1v1 (players,
 ball, 34 pads; 37 tokens x 24), so its TorchScript actor runs on the env's obs
-tensors directly. Actions index Nexto's lookup table, which is why the D3
-profile now trains on that same table :3
+tensors directly. The packed ``nexto_packed`` profile emits ``q`` + ``kvp``
+instead; :func:`python.rl_arch.unpack_kv` rebuilds the full ``kv`` Nexto needs
+from those 242 fields (the omitted pad fields are schema constants). Actions
+index Nexto's lookup table, which is why the D3 profile trains on that table :3
 """
 
 from __future__ import annotations
@@ -13,6 +15,11 @@ import zipfile
 from pathlib import Path
 
 import torch
+
+try:
+    from python.rl_arch import PACKED_KV_DIM, unpack_kv
+except ModuleNotFoundError:  # imported with only ``python/`` on sys.path
+    from rl_arch import PACKED_KV_DIM, unpack_kv
 
 NEXTO_TOKENS = 37
 _CPU_PIN = b'device=torch.device("cpu")'
@@ -55,6 +62,8 @@ class NextoOpponent:
 
     @torch.no_grad()
     def logits(self, q: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
+        if kv.shape[-1] == PACKED_KV_DIM:
+            kv = unpack_kv(kv)
         b = q.shape[0]
         mask = torch.zeros((b, kv.shape[1]), device=q.device, dtype=torch.float32)
         out, _ = self.actor((q.float().reshape(b, 1, -1), kv.float(), mask))
@@ -68,4 +77,10 @@ class NextoOpponent:
         return torch.distributions.Categorical(logits=lg).sample()
 
     def act_and_value(self, obs: dict[str, torch.Tensor], deterministic: bool = True):
-        return self.act(obs["q"], obs["kv"]), None, None
+        kv = obs["kv"] if "kv" in obs else obs["kvp"]
+        return self.act(obs["q"], kv), None, None
+
+    def act_obs(self, obs: dict[str, torch.Tensor], lo: int, hi: int) -> torch.Tensor:
+        """Orange-seat actions for arenas ``[lo, hi)`` from packed or legacy obs."""
+        kv = obs["kv"] if "kv" in obs else obs["kvp"]
+        return self.act(obs["q"][lo:hi, 1], kv[lo:hi, 1])

@@ -2,8 +2,8 @@
 
 Builds a canonical :class:`python.rl_profile.TrainingProfile` and 3-stage
 :class:`python.rl_profile_schedule.ProfileSchedule` using GPU-native reward
-terms, reset scenarios, Nexto ``(q, kv)`` observations, 90 discrete actions,
-and :class:`python.rl_arch.StrikerNet`.
+terms, reset scenarios, native packed Nexto ``(q, kvp)`` observations, 90
+discrete actions, and :class:`python.rl_arch.StrikerNet`.
 """
 
 from __future__ import annotations
@@ -23,6 +23,8 @@ __all__ = [
     "build_d3_reset_spec",
     "build_d3_schedule",
     "build_d3_profile",
+    "OBS_PROFILE_CHOICES",
+    "resolve_obs_profile",
 ]
 
 REWARD_TERM_NAMES = (
@@ -46,6 +48,35 @@ RESET_SCENARIO_NAMES = (
     "awkward_corner_defense",
     "roof_ball_carry",
 )
+
+OBS_PROFILE_CHOICES = ("auto", "nexto_packed", "nexto")
+
+
+def resolve_obs_profile(obs_profile: str = "auto") -> str:
+    """Resolve ``auto`` to ``nexto_packed`` when available, else legacy ``nexto``.
+
+    ``nexto_packed`` is an engine/schema capability contributed by the packed
+    observation branch; ``nexto`` remains the explicit fallback for A/B runs.
+    """
+    if obs_profile not in OBS_PROFILE_CHOICES:
+        raise ValueError(
+            f"unknown obs profile {obs_profile!r} (expected one of {OBS_PROFILE_CHOICES})"
+        )
+    if obs_profile == "auto":
+        try:
+            make_obs_profile("nexto_packed")
+        except ValueError:
+            return "nexto"
+        return "nexto_packed"
+    if obs_profile == "nexto_packed":
+        try:
+            make_obs_profile("nexto_packed")
+        except ValueError as exc:
+            raise ValueError(
+                "obs_profile='nexto_packed' needs the packed engine/schema build; "
+                "use obs_profile='auto' or 'nexto' on older builds"
+            ) from exc
+    return obs_profile
 
 
 def build_d3_reward_spec() -> RewardSpec:
@@ -243,20 +274,42 @@ def build_d3_profile(
     n_blocks: int = 1,
     checkpoint_dir: str | None = None,
     with_state: bool = False,
+    obs_profile: str = "auto",
     extra_action_rows: list[list[float]] | None = None,
     obs_transform: Any = None,
     kickoff_only: bool = False,
 ) -> TrainingProfile:
     """Build a validated, serializable :class:`TrainingProfile` for D3 1v1.
 
+    ``obs_profile`` is ``"auto"`` (native ``nexto_packed`` whenever the schema
+    has it, else legacy ``nexto``), ``"nexto_packed"`` or ``"nexto"``.
+    ``nexto_packed`` requests the engine's native ``q [N,2,32]`` + ``kvp
+    [N,2,242]`` outputs, with ``state``/``obs_transform`` sections appended to
+    that packed spec. Legacy ``nexto`` keeps the full ``kv [N,2,37,24]``.
     ``extra_action_rows`` are appended after the 90 policy actions (rows only an
     opponent picks); ``obs_transform`` adds outputs to the observation spec.
     """
     action_table = build_nexto_action_table().tolist()  # shared with the Nexto opponent
     action_table += [list(map(float, r)) for r in (extra_action_rows or [])]
-    obs_spec = with_state_output(make_obs_profile("nexto")) if with_state else None
-    if obs_transform is not None:
-        obs_spec = obs_transform(obs_spec if obs_spec is not None else make_obs_profile("nexto"))
+    profile_name = resolve_obs_profile(obs_profile)
+    if profile_name == "nexto":
+        obs_spec = with_state_output(make_obs_profile("nexto")) if with_state else None
+        if obs_transform is not None:
+            obs_spec = obs_transform(obs_spec if obs_spec is not None else make_obs_profile("nexto"))
+        observation: dict[str, Any] = (
+            {"profile": "custom", "obs_spec": obs_spec}
+            if obs_spec is not None
+            else {"profile": "nexto", "obs_spec": None}
+        )
+    else:
+        packed_spec = make_obs_profile("nexto_packed")
+        if with_state:
+            packed_spec = with_state_output(packed_spec)
+        if obs_transform is not None:
+            packed_spec = obs_transform(packed_spec)
+        # Always pass the packed schema explicitly: it carries appended
+        # state/qm sections and rides the generic validated custom-spec path.
+        observation = {"profile": "custom", "obs_spec": packed_spec}
     reward_spec = build_d3_reward_spec().to_dict()
     reset_spec = build_d3_reset_spec(kickoff_only).to_dict()
 
@@ -277,11 +330,7 @@ def build_d3_profile(
             "table_rows": len(action_table),
             "table": action_table,
         },
-        "observation": (
-            {"profile": "custom", "obs_spec": obs_spec}
-            if obs_spec is not None
-            else {"profile": "nexto", "obs_spec": None}
-        ),
+        "observation": observation,
         "reward": {
             "profile": "custom",
             "reward_spec": reward_spec,

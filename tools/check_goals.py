@@ -47,7 +47,8 @@ def main() -> None:
     blue_net = orange_net = dev_ok = dev_bad = py_ok = py_bad = 0
     for _ in range(args.steps):
         obs = env.obs
-        a_blue = nexto.act(obs["q"][:, 0], obs["kv"][:, 0])
+        kv = obs["kvp"] if "kvp" in obs else obs["kv"]
+        a_blue = nexto.act(obs["q"][:, 0], kv[:, 0])
         acts = torch.stack((a_blue, torch.full_like(a_blue, idle)), dim=1)
         out = env.step(acts)
         nxt = out.obs[STATE_OUTPUT].float()

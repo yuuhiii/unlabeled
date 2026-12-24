@@ -1,6 +1,7 @@
 """GPU check for the Python reward stack's ``state`` obs output.
 
-1. q/kv from the nexto+state custom spec match the plain nexto profile exactly.
+1. q and kv/kvp from the state-augmented (packed when available) spec match
+   the plain profile exactly.
 2. state values are sane (mirroring, boost range, touch timer).
 3. Times the reward stack per step at the training N, nyaa~
 """
@@ -34,9 +35,11 @@ def check_parity(soccar: str, count: int, steps: int) -> None:
     for _ in range(steps):
         act = torch.randint(0, 90, (count, 2), device="cuda", generator=gen, dtype=torch.int64)
         oa, ob = a.step(act).obs, b.step(act).obs
-        for k in ("q", "kv"):
+        keys = ("q", "kvp") if "kvp" in oa else ("q", "kv")
+        for k in keys:
             worst = max(worst, float((oa[k].float() - ob[k].float()).abs().max()))
-    print(f"q/kv parity over {steps} steps x {count} arenas: worst abs diff {worst:.3g}")
+    kv_name = "kvp" if "kvp" in oa else "kv"
+    print(f"q/{kv_name} parity over {steps} steps x {count} arenas: worst abs diff {worst:.3g}")
     assert worst == 0.0, "state output changed the policy observation"
     s = b.obs[STATE_OUTPUT].float()
     mirror = float((s[:, 0, 1] + s[:, 1, 1]).abs().max())
