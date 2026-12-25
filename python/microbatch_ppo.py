@@ -37,7 +37,7 @@ def actor_loss(
     idx: torch.Tensor,
     coefs: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Policy and entropy loss with detached ``[pg, entropy, approx_kl]``."""
+    """Policy and entropy loss with detached ``[pg, entropy, approx_kl, clipped share]``."""
     with _autocast(amp_dtype):
         logits = model.actor_logits({"q": q[idx].float(), "kvp": kvp[idx].float()})
     logp_all = F.log_softmax(logits.float(), dim=-1)
@@ -49,7 +49,8 @@ def actor_loss(
     clipped = torch.clamp(ratio, 1.0 - coefs[0], 1.0 + coefs[0])
     pg = -torch.min(ratio * mb_adv, clipped * mb_adv).mean()
     kl = ((ratio - 1.0) - log_ratio).mean()
-    return pg - coefs[2] * entropy, torch.stack((pg, entropy, kl)).detach()
+    hit = ((ratio - 1.0).abs() > coefs[0]).float().mean()
+    return pg - coefs[2] * entropy, torch.stack((pg, entropy, kl, hit)).detach()
 
 
 def critic_loss(
@@ -61,10 +62,17 @@ def critic_loss(
     idx: torch.Tensor,
     coefs: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Scaled value loss with the detached unscaled value loss."""
+    """Scaled value loss with the detached unscaled value loss.
+
+    A model with its own ``value_loss(obs, returns)`` is trained on that loss.
+    """
+    obs = {"q": q[idx].float(), "kvp": kvp[idx].float()}
+    own_loss = getattr(model, "value_loss", None)
     with _autocast(amp_dtype):
-        value = model.forward_value({"q": q[idx].float(), "kvp": kvp[idx].float()})
-    vf = F.mse_loss(value.float(), ret[idx])
+        if own_loss is not None:
+            vf = own_loss(obs, ret[idx])
+        else:
+            vf = F.mse_loss(model.forward_value(obs).float(), ret[idx])
     return coefs[1] * vf, vf.detach()
 
 
@@ -85,10 +93,12 @@ class MicrobatchPpo:
         micro_rows: int = MICRO_ROWS,
         compiled: bool = True,
         graphed: bool = True,
+        clip_groups: Sequence[Sequence[nn.Parameter]] | None = None,
     ) -> None:
         device = next(model.parameters()).device
         self.optimizer = optimizer
         self.params = list(model.parameters())
+        self.clip_groups = [list(g) for g in clip_groups or [self.params]]
         self.micro_rows = min(micro_rows, minibatch_size)
         self.graphed = graphed
         self._actor: Any = functools.partial(actor_loss, model, amp_dtype)
@@ -97,8 +107,9 @@ class MicrobatchPpo:
             self._actor = torch.compile(self._actor, dynamic=False)
             self._critic = torch.compile(self._critic, dynamic=False)
         self._idx = torch.empty(minibatch_size, dtype=torch.int64, device=device)
+        self._critic_idx = torch.empty_like(self._idx)
         self._coefs = torch.zeros(3, device=device)
-        self._stats = torch.zeros(4, device=device)
+        self._stats = torch.zeros(5 + len(self.clip_groups), device=device)
         self._batch: list[torch.Tensor] = []
         self._grad_clip = 0.0
         self._graph: Any = None
@@ -126,9 +137,10 @@ class MicrobatchPpo:
             if self._graph is not None and self._recording_key() != self._key:
                 self._graph = None
 
-    def step(self, idx: torch.Tensor) -> None:
-        """Run one optimizer step on the rows in ``idx``."""
+    def step(self, idx: torch.Tensor, critic_idx: torch.Tensor | None = None) -> None:
+        """Run one optimizer step on the rows in ``idx`` (the critic may use its own rows)."""
         self._idx.copy_(idx)
+        self._critic_idx.copy_(idx if critic_idx is None else critic_idx)
         self._steps += 1
         if not self.graphed or self._eager_left > 0:
             self._run()
@@ -140,7 +152,11 @@ class MicrobatchPpo:
 
     def mean_stats(self) -> torch.Tensor:
         """Mean ``[pg, vf, entropy, approx_kl]`` over the steps since ``begin``."""
-        return self._stats / max(self._steps, 1)
+        return self._stats[:4] / max(self._steps, 1)
+
+    def mean_details(self) -> torch.Tensor:
+        """Mean ``[clipped share, grad norm per clip group...]`` over the steps since ``begin``."""
+        return self._stats[4:] / max(self._steps, 1)
 
     def _recording_key(self) -> tuple[Any, ...]:
         tensors = [*self._batch, *self.params]
@@ -185,11 +201,12 @@ class MicrobatchPpo:
             loss, stats = self._actor(q, kvp, act, logp, adv, part, self._coefs)
             self._add_grads(loss * weight)
             self._stats[0].add_(stats[0], alpha=weight)
-            self._stats[2:].add_(stats[1:], alpha=weight)
-        for part in self._idx.split(self.micro_rows):
+            self._stats[2:5].add_(stats[1:], alpha=weight)
+        for part in self._critic_idx.split(self.micro_rows):
             weight = part.numel() / total
             loss, vf = self._critic(q, kvp, ret, part, self._coefs)
             self._add_grads(loss * weight)
             self._stats[1].add_(vf, alpha=weight)
-        nn.utils.clip_grad_norm_(self.params, self._grad_clip)
+        for slot, group in enumerate(self.clip_groups, start=5):
+            self._stats[slot].add_(nn.utils.clip_grad_norm_(group, self._grad_clip))
         self.optimizer.step()
