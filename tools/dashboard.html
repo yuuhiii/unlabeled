@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Giga bot training</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f6f6f4; --surface: #ffffff; --ink: #191919; --ink-2: #666666; --line: #e4e4e1; --grid: #eeeeeb;
+  --s1: #257de0; --s2: #f47230; --s3: #00b894;
+  --good: #0aac23; --warn: #fbb315; --bad: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #101010; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c; --line: #2c2c2c; --grid: #262626;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+main { max-width: 1480px; margin: 0 auto; padding: 24px; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; margin-bottom: 16px; }
+h1 { font-size: 22px; font-weight: 600; margin: 0; }
+h2 { font-size: 16px; font-weight: 600; margin: 32px 0 12px; }
+h3 { font-size: 14px; font-weight: 600; margin: 0; }
+.muted { color: var(--ink-2); }
+.filters { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 16px; }
+.filters label { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-2); }
+select { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; }
+select:focus-visible, svg:focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.tile, .card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+.tile b { display: block; font-size: 24px; font-weight: 600; line-height: 1.2; }
+.checks { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 20px; }
+.checks li { display: flex; gap: 6px; align-items: center; }
+.dot { width: 16px; height: 16px; flex: none; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: 12px; }
+.card p { margin: 2px 0 8px; font-size: 13px; min-height: 2.9em; }
+.legend { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 12px; min-height: 18px; color: var(--ink-2); }
+.legend b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.key { display: inline-block; width: 14px; height: 2px; border-radius: 1px; vertical-align: middle; margin-right: 6px; }
+svg.plot { display: block; width: 100%; height: 190px; touch-action: pan-y; }
+svg text { fill: var(--ink-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+#tip { position: fixed; pointer-events: none; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 16px rgb(0 0 0 / .14); display: none; z-index: 5; }
+#tip b { font-variant-numeric: tabular-nums; }
+.empty { height: 190px; display: grid; place-items: center; color: var(--ink-2); }
+table { border-collapse: collapse; width: 100%; background: var(--surface); font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 6px 12px; border-bottom: 1px solid var(--line); }
+td.n, th.n { text-align: right; }
+details { margin-top: 32px; }
+summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Giga bot training</h1><span id="state" class="muted" role="status">Connecting</span></header>
+  <div class="filters">
+    <label>Show <select id="range"><option value="0">whole run</option><option value="0.5">last 30 minutes</option><option value="2">last 2 hours</option><option value="6">last 6 hours</option></select></label>
+    <label>Across <select id="axis"><option value="time">hours trained</option><option value="steps">agent steps</option></select></label>
+    <label>Smoothing <select id="smooth"><option value="1">off</option><option value="7" selected>light</option><option value="25">strong</option></select></label>
+  </div>
+  <section class="tiles" id="tiles"></section>
+  <ul class="checks" id="checks"></ul>
+  <h2>Main bot: is it getting better?</h2><section class="grid" id="g-main"></section>
+  <h2>Main bot: how it plays</h2><section class="grid" id="g-play"></section>
+  <h2>Main bot: inside the learning</h2><section class="grid" id="g-inside"></section>
+  <h2>Kickoff bot</h2><section class="grid" id="g-kick"></section>
+  <details><summary>Latest numbers as a table</summary><table><thead><tr><th>Chart</th><th>Series</th><th class="n">Latest</th><th class="n">Lowest</th><th class="n">Highest</th></tr></thead><tbody id="table"></tbody></table></details>
+</main>
+<div id="tip"></div>
+<script>
+const pct = v => v.toFixed(1) + "%", num = d => v => v.toFixed(d), plain = v => Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 1 ? v.toFixed(2) : v.toPrecision(3);
+const CHARTS = [
+  {at: "main", run: "main", kind: "eval", title: "Chance to win a 5-minute match", note: "Against older copies of itself. The first copy should fall behind quickly; the last one stays near 50–70%.", fmt: pct, min: 0, max: 100, mid: 50, raw: true, series: [["win_pct_rung", "last billion"], ["win_pct_old", "much older"], ["win_pct_first", "first copy"]]},
+  {at: "main", run: "main", kind: "eval", title: "Elo on its own ladder", note: "Chained from matches against earlier copies. Only comparable within this run.", fmt: num(0), raw: true, series: [["elo", "Elo"]]},
+  {at: "main", run: "main", kind: "train", title: "Goals won against past copies", note: "Live share of goals in the arenas where it trains against older selves.", fmt: pct, mid: 50, series: [["pool_goal_pct", "goal share"]]},
+  {at: "main", run: "main", kind: "train", title: "Goals per game minute", note: "All training arenas, both sides. Rises first, then flattens once it learns to defend.", fmt: num(2), min: 0, series: [["goals_per_min", "goals"]]},
+  {at: "play", run: "main", kind: "train", title: "Car habits", note: "Share of time spent at supersonic speed, in the air, or mid-flip.", fmt: pct, min: 0, series: [["supersonic_pct", "supersonic"], ["air_pct", "in the air"], ["flip_pct", "flipping"]]},
+  {at: "play", run: "main", kind: "eval", title: "Ball contact per minute", note: "Touches, high aerial touches and saves in the test matches.", fmt: num(2), min: 0, raw: true, series: [["touches_per_min", "touches"], ["air_touches_per_min", "aerial"], ["saves_per_min", "saves"]]},
+  {at: "play", run: "main", kind: "train", title: "Average car speed", note: "2,300 is the top speed of a car.", fmt: num(0), min: 0, max: 2300, series: [["speed", "uu/s"]]},
+  {at: "play", run: "main", kind: "train", title: "Boost and spacing", note: "Boost left in the tank, and how often the cars sit on top of each other.", fmt: pct, min: 0, series: [["boost_left", "boost left"], ["cars_close_pct", "cars within 400 uu"]]},
+  {at: "play", run: "main", kind: "eval", title: "Main bot on kickoffs", note: "Without the kickoff specialist, against its last copy.", fmt: v => pct(100 * v), min: 0, max: 1, mid: .5, raw: true, series: [["kickoff_first_touch_rate", "first touch"], ["kickoff_forward_rate", "ball goes forward"]]},
+  {at: "inside", run: "main", kind: "train", title: "Helper rewards fading out", note: "Helper rewards end at zero, so only goals count. Kickoff starts become more common.", fmt: v => pct(100 * v), min: 0, max: 1, series: [["scaffold", "helper rewards"], ["kickoff_share", "kickoff starts"]]},
+  {at: "inside", run: "main", kind: "train", title: "Helper reward earned per step", note: "What blue still collects from touches and ball movement.", fmt: plain, series: [["shaping", "reward"]]},
+  {at: "inside", run: "main", kind: "train", title: "How well it predicts the outcome", note: "Explained variance of the critic: 100% is perfect, below 0% is worse than guessing the average.", fmt: v => pct(100 * v), max: 1, series: [["explained_var", "explained"]]},
+  {at: "inside", run: "main", kind: "train", title: "Critic loss", note: "Error of the predicted outcome distribution.", fmt: num(3), series: [["vf", "loss"]]},
+  {at: "inside", run: "main", kind: "train", title: "Entropy", note: "How undecided it still is between 123 actions. A sudden crash to zero is bad.", fmt: num(2), min: 0, series: [["ent", "nats"]]},
+  {at: "inside", run: "main", kind: "train", title: "Policy change per update (KL)", note: "Size of each step. Above 0.05 is too jumpy.", fmt: num(4), min: 0, series: [["kl", "KL"]]},
+  {at: "inside", run: "main", kind: "train", title: "Rows used and clipped", note: "Share of moves worth learning from, and share stopped by the PPO clip.", fmt: v => pct(100 * v), min: 0, series: [["kept_share", "kept"], ["clip_share", "clipped"]]},
+  {at: "inside", run: "main", kind: "train", title: "Gradient size", note: "Before clipping at 0.5.", fmt: plain, min: 0, series: [["actor_grad", "policy"], ["critic_grad", "critic"]]},
+  {at: "inside", run: "main", kind: "train", title: "Training speed", note: "Million agent steps per second on the L4, shared with the kickoff bot.", fmt: v => (v / 1e6).toFixed(2) + "M", min: 0, series: [["sps", "steps/s"]]},
+  {at: "kick", run: "kickoff", kind: "train", title: "Speedflip kickoffs", note: "On time means within 33 ms of the best kickoff a search could find.", fmt: pct, min: 0, max: 100, series: [["on_time_pct", "on time"], ["exact_pct", "as fast or faster"], ["grounded_pct", "wheels down at the ball"]]},
+  {at: "kick", run: "kickoff", kind: "train", title: "Time to reach the ball", note: "Milliseconds from go. The searched best is 1,867 to 2,467 depending on the spot.", fmt: num(0), series: [["touch_ms_0", "diagonal"], ["touch_ms_2", "off-centre"], ["touch_ms_4", "far back"]]},
+  {at: "kick", run: "kickoff", kind: "train", title: "First touch in real kickoffs", note: "How often it reaches the ball first against each rival.", fmt: pct, min: 0, max: 100, mid: 50, series: [["first_touch_main_pct", "main bot"], ["first_touch_past_pct", "past kickoffs"]]},
+  {at: "kick", run: "kickoff", kind: "train", title: "Position after 4 seconds", note: "Goal chance the kickoff is worth: +1 is a certain goal, 0 is even.", fmt: num(3), mid: 0, series: [["outcome_main", "vs main bot"], ["outcome_past", "vs past kickoffs"]]},
+  {at: "kick", run: "kickoff", kind: "train", title: "Kickoff entropy", note: "Low is expected here: a perfect kickoff has little to choose.", fmt: num(2), min: 0, series: [["ent", "nats"]]},
+];
+const COLORS = ["var(--s1)", "var(--s2)", "var(--s3)"];
+const rows = {main: [], kickoff: []};
+const $ = id => document.getElementById(id);
+const NS = "http://www.w3.org/2000/svg";
+const el = (tag, attrs = {}, text) => { const n = document.createElementNS(NS, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); if (text != null) n.textContent = text; return n; };
+const h = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+const steps = v => v >= 1e9 ? (v / 1e9).toFixed(2) + "B" : (v / 1e6).toFixed(0) + "M";
+let clock = Date.now() / 1000;
+
+function trainedHours(run) {
+  let total = 0, last = null;
+  for (const r of rows[run]) {
+    const t = when(r);
+    if (last != null && r.kind !== "meta") total += Math.max(0, t - last);
+    last = t;
+    r._h = total / 3600;
+  }
+}
+const when = r => r.unix ?? 0;
+
+function smoothed(points, width) {
+  if (width <= 1) return points;
+  const half = (width - 1) / 2;
+  return points.map((p, i) => { let s = 0, n = 0; for (let j = Math.max(0, i - half); j <= Math.min(points.length - 1, i + half); j++) { s += points[j][1]; n++; } return [p[0], s / n]; });
+}
+function thin(points, max = 500) {
+  if (points.length <= max) return points;
+  const size = points.length / max, out = [];
+  for (let i = 0; i < max; i++) { const part = points.slice(Math.floor(i * size), Math.floor((i + 1) * size)); out.push([part[part.length - 1][0], part.reduce((a, p) => a + p[1], 0) / part.length]); }
+  return out;
+}
+function dataFor(c) {
+  const all = rows[c.run], hours = +$("range").value, byTime = $("axis").value === "time", width = c.raw ? 1 : +$("smooth").value;
+  const end = all.length ? all[all.length - 1]._h : 0;
+  const part = all.filter(r => r.kind === c.kind && (!hours || r._h >= end - hours));
+  return c.series.map(([key]) => smoothed(thin(part.filter(r => Number.isFinite(r[key])).map(r => [byTime ? r._h : r.total_agent_steps, r[key]])), width));
+}
+function niceTicks(lo, hi, want = 4) {
+  const span = hi - lo || 1, raw = span / want, mag = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => span / s <= want + .5);
+  const out = []; for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + step * 1e-6; v += step) out.push(Math.abs(v) < step * 1e-6 ? 0 : v);
+  return out;
+}
+const W = 420, H = 190, L = 50, R = 10, T = 10, B = 24;
+
+function draw(c) {
+  const lines = dataFor(c), body = c.body, legend = c.legend;
+  legend.replaceChildren(...c.series.map(([, name], i) => {
+    const s = h("span"), k = h("i", "key"), last = lines[i][lines[i].length - 1];
+    k.style.background = COLORS[i];
+    s.append(k, name + " ", h("b", "", last ? c.fmt(last[1]) : "–"));
+    return s;
+  }));
+  const pts = lines.flat();
+  if (!pts.length) { body.replaceChildren(h("div", "empty", "Nothing logged yet")); return; }
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const [x, y] of pts) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  if (c.min != null) y0 = c.min; if (c.max != null) y1 = c.max;
+  if (c.mid != null && c.min == null) { const d = Math.max(y1 - c.mid, c.mid - y0, 1e-9) * 1.1; y0 = c.mid - d; y1 = c.mid + d; }
+  if (y1 - y0 < 1e-9) { const d = Math.abs(y1) * .1 || 1; y0 -= c.min != null ? 0 : d; y1 += d; }
+  else { const pad = (y1 - y0) * .06; if (c.min == null && c.mid == null) y0 -= pad; if (c.max == null && c.mid == null) y1 += pad; }
+  if (x1 - x0 < 1e-9) x1 = x0 + 1;
+  const X = v => L + (v - x0) / (x1 - x0) * (W - L - R), Y = v => T + (1 - (Math.min(y1, Math.max(y0, v)) - y0) / (y1 - y0)) * (H - T - B);
+  const svg = el("svg", {class: "plot", viewBox: `0 0 ${W} ${H}`, role: "img", tabindex: 0, "aria-label": c.title + ". " + c.series.map(([, n], i) => { const p = lines[i][lines[i].length - 1]; return n + ": " + (p ? c.fmt(p[1]) : "no data"); }).join(", ")});
+  for (const v of niceTicks(y0, y1)) { svg.append(el("line", {x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: "var(--grid)"}), el("text", {x: L - 6, y: Y(v) + 4, "text-anchor": "end"}, c.fmt(v))); }
+  if (c.mid != null) svg.append(el("line", {x1: L, x2: W - R, y1: Y(c.mid), y2: Y(c.mid), stroke: "var(--ink-2)", "stroke-width": 1}));
+  const byTime = $("axis").value === "time", xf = v => byTime ? (x1 - x0 < .5 ? (v * 60).toFixed(0) + " min" : v.toFixed(1) + " h") : steps(v);
+  niceTicks(x0, x1, 4).forEach(v => { const at = X(v); if (at < W - 18) svg.append(el("text", {x: at, y: H - 6, "text-anchor": at < L + 12 ? "start" : "middle"}, xf(v))); });
+  lines.forEach((line, i) => {
+    if (line.length === 1) svg.append(el("circle", {cx: X(line[0][0]), cy: Y(line[0][1]), r: 4, fill: COLORS[i]}));
+    else if (line.length) svg.append(el("path", {d: "M" + line.map(p => X(p[0]).toFixed(1) + " " + Y(p[1]).toFixed(1)).join("L"), fill: "none", stroke: COLORS[i], "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round", "vector-effect": "non-scaling-stroke"}));
+  });
+  const hair = el("line", {y1: T, y2: H - B, stroke: "var(--ink-2)", visibility: "hidden"}); svg.append(hair);
+  const xs = [...new Set(pts.map(p => p[0]))].sort((a, b) => a - b);
+  let index = xs.length - 1;
+  const show = (i, px, py) => {
+    index = Math.max(0, Math.min(xs.length - 1, i));
+    const x = xs[index]; hair.setAttribute("x1", X(x)); hair.setAttribute("x2", X(x)); hair.setAttribute("visibility", "visible");
+    const tip = $("tip"); tip.replaceChildren(h("div", "muted", xf(x)));
+    lines.forEach((line, k) => { if (!line.length) return; const p = line.reduce((a, b) => Math.abs(b[0] - x) < Math.abs(a[0] - x) ? b : a); const d = h("div"), key = h("i", "key"); key.style.background = COLORS[k]; d.append(key, h("b", "", c.fmt(p[1])), " " + c.series[k][1]); tip.append(d); });
+    tip.style.display = "block"; const w = tip.offsetWidth; tip.style.left = Math.min(innerWidth - w - 8, px + 14) + "px"; tip.style.top = Math.max(8, py - tip.offsetHeight - 10) + "px";
+  };
+  const hide = () => { hair.setAttribute("visibility", "hidden"); $("tip").style.display = "none"; c.busy = false; };
+  svg.addEventListener("pointermove", e => { c.busy = true; const box = svg.getBoundingClientRect(), scale = Math.min(box.width / W, box.height / H), off = (box.width - W * scale) / 2, x = x0 + ((e.clientX - box.left - off) / scale - L) / (W - L - R) * (x1 - x0); let lo = 0; xs.forEach((v, i) => { if (Math.abs(v - x) < Math.abs(xs[lo] - x)) lo = i; }); show(lo, e.clientX, e.clientY); });
+  svg.addEventListener("pointerleave", hide); svg.addEventListener("blur", hide);
+  svg.addEventListener("keydown", e => { if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return; e.preventDefault(); c.busy = true; const box = svg.getBoundingClientRect(); show(index + (e.key === "ArrowLeft" ? -1 : 1), box.left + box.width / 2, box.top + 20); });
+  body.replaceChildren(svg);
+}
+const lastOf = (run, kind, key) => { for (let i = rows[run].length - 1; i >= 0; i--) { const r = rows[run][i]; if (r.kind === kind && Number.isFinite(r[key])) return r[key]; } return null; };
+const lastRow = run => rows[run][rows[run].length - 1];
+
+function tiles() {
+  const main = lastRow("main"), show = (v, f) => v == null ? "–" : f(v);
+  const list = [
+    ["Main bot steps", main ? steps(main.total_agent_steps) : "–", main ? main._h.toFixed(1) + " hours trained" : "not started"],
+    ["Win chance vs last billion", show(lastOf("main", "eval", "win_pct_rung"), pct), "5-minute match"],
+    ["Elo gained", show(lastOf("main", "eval", "elo"), num(0)), "since its first copy"],
+    ["Speed", show(lastOf("main", "train", "sps"), v => (v / 1e6).toFixed(2) + "M/s"), "agent steps"],
+    ["Speedflips on time", show(lastOf("kickoff", "train", "on_time_pct"), pct), "within 33 ms of the best"],
+    ["Kickoff vs main bot", show(lastOf("kickoff", "train", "first_touch_main_pct"), pct), "reaches the ball first"],
+  ];
+  $("tiles").replaceChildren(...list.map(([name, value, sub]) => { const t = h("div", "tile"); t.append(h("span", "muted", name), h("b", "", value), h("span", "muted", sub)); return t; }));
+}
+function icon(level) {
+  const svg = el("svg", {class: "dot", viewBox: "0 0 16 16", "aria-hidden": true}), color = {good: "var(--good)", warn: "var(--warn)", bad: "var(--bad)"}[level];
+  svg.append(el(level === "warn" ? "path" : "circle", level === "warn" ? {d: "M8 1.5 15 14.5H1Z", fill: color} : {cx: 8, cy: 8, r: 7, fill: color}));
+  svg.append(el("path", {d: level === "good" ? "M4.8 8.3 7 10.5 11.2 5.8" : "M8 5.5v4M8 11.6v.6", stroke: level === "warn" ? "#191919" : "#fff", "stroke-width": 1.6, fill: "none", "stroke-linecap": "round"}));
+  return svg;
+}
+function checks() {
+  const out = [], add = (ok, good, bad, level = "warn") => out.push([ok ? "good" : level, ok ? good : bad]);
+  for (const [run, name] of [["main", "Main bot"], ["kickoff", "Kickoff bot"]]) {
+    const last = lastRow(run); if (!last) { out.push(["warn", name + " has not logged anything yet"]); continue; }
+    const age = clock - when(last), stopped = last.kind === "stop";
+    add(age < 240 && !stopped, name + " is running", name + (stopped ? " stopped: " + last.reason : " has been silent for " + (age / 60).toFixed(0) + " min"), "bad");
+  }
+  const kl = lastOf("main", "train", "kl"), ent = lastOf("main", "train", "ent"), ev = lastOf("main", "train", "explained_var"), win = lastOf("main", "eval", "win_pct_first");
+  if (kl != null) add(kl < .05, "Update size is calm", "Updates are too large (KL " + kl.toFixed(3) + ")");
+  if (ent != null) add(ent > .3, "Still exploring", "Entropy has collapsed (" + ent.toFixed(2) + ")");
+  if (ev != null) add(ev > 0, "Critic beats guessing", "Critic is worse than guessing");
+  if (win != null) add(win > 50, "Beats its first copy", "Loses to its first copy", "bad");
+  $("checks").replaceChildren(...out.map(([level, text]) => { const li = h("li"); li.append(icon(level), text); return li; }));
+}
+function table() {
+  $("table").replaceChildren(...CHARTS.flatMap(c => { const lines = dataFor(c); return c.series.map(([, name], i) => { const tr = h("tr"), v = lines[i].map(p => p[1]); tr.append(h("td", "", c.title), h("td", "", name), ...[v[v.length - 1], v.length ? v.reduce((a, b) => Math.min(a, b)) : null, v.length ? v.reduce((a, b) => Math.max(a, b)) : null].map(x => h("td", "n", x == null ? "–" : c.fmt(x)))); return tr; }); }));
+}
+function render() { ["main", "kickoff"].forEach(trainedHours); tiles(); checks(); CHARTS.forEach(c => { if (!c.busy) draw(c); }); table(); }
+
+for (const c of CHARTS) { const card = h("article", "card"); c.legend = h("div", "legend"); c.body = h("div"); card.append(h("h3", "", c.title), h("p", "muted", c.note), c.legend, c.body); $("g-" + c.at).append(card); }
+for (const id of ["range", "axis", "smooth"]) $(id).addEventListener("change", render);
+
+async function refresh() {
+  try {
+    const answer = await fetch(`/data?main=${rows.main.length}&kickoff=${rows.kickoff.length}`), body = await answer.json();
+    let fresh = false;
+    for (const run in body.runs) { const {from, rows: more} = body.runs[run]; if (from < rows[run].length) { rows[run].length = from; fresh = true; } if (more.length) { rows[run].push(...more); fresh = true; } }
+    clock = body.now;
+    const age = Math.round(body.now - body.pulled);
+    $("state").textContent = body.error ? "Not connected to the GPU: " + body.error.slice(0, 160) : "Live, updated " + age + " s ago";
+    if (fresh || !refresh.once) { refresh.once = true; render(); } else checks();
+  } catch (err) { $("state").textContent = "Dashboard server is not answering (" + err.message + ")"; }
+  setTimeout(refresh, 5000);
+}
+refresh();
+</script>
+</body>
+</html>

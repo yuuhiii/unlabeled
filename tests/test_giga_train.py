@@ -108,7 +108,7 @@ class LearnerTest(unittest.TestCase):
     def test_update_learns_and_moves_ema_slowly(self) -> None:
         net = _net()
         learner = Learner(net, lr=1e-3, minibatch_size=64, amp_dtype=None, graphed=False)
-        before = copy_state(net)
+        before = {k: v.clone() for k, v in net.state_dict().items()}
         stats = learner.update(_rollout(net), StepSettings(0.99, 0.95, 0.01, 0.3))
         self.assertAlmostEqual(stats["kept_share"], 0.3, delta=0.08)
         self.assertGreater(stats["actor_grad"], 0.0)

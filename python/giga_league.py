@@ -13,7 +13,9 @@ State = dict[str, torch.Tensor]
 
 
 def copy_state(model: torch.nn.Module) -> State:
-    return {k: v.detach().clone() for k, v in model.state_dict().items()}
+    """Half-precision copy: plenty to act with, and checkpoints with many past selves stay small."""
+    return {k: v.detach().to(torch.float16, copy=True) if v.is_floating_point() else v.detach().clone()
+            for k, v in model.state_dict().items()}
 
 
 def elo_gap(goals_for: float, goals_against: float) -> float:
