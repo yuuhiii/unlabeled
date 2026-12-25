@@ -11,7 +11,7 @@ from torch import nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from python.rl_arch import StrikerNet, norm_linear  # noqa: E402
+from python.rl_arch import StrikerNet, _PreNormResBlock, norm_linear  # noqa: E402
 
 
 def _randomized(module: nn.Module) -> nn.Module:
@@ -53,6 +53,30 @@ class NormLinearTest(unittest.TestCase):
             got = norm_linear(norm, linear, x)
         self.assertEqual(got.dtype, torch.bfloat16)
         self.assertLess((got.float() - want).abs().max().item(), 0.05 * want.std().item())
+
+
+class ResBlockPrecisionTest(unittest.TestCase):
+    def setUp(self) -> None:
+        torch.manual_seed(7)
+        self.block = _randomized(_PreNormResBlock(64))
+        self.x = torch.randn(512, 64)
+
+    def test_full_precision_output_is_unchanged(self) -> None:
+        blk, x = self.block, self.x
+        want = x + blk.fc2(torch.nn.functional.silu(norm_linear(blk.norm, blk.fc1, x)))
+        self.assertTrue(torch.equal(blk(x), want))
+
+    def test_residual_stays_bf16_and_close_under_autocast(self) -> None:
+        want = self.block(self.x)
+        params = list(self.block.parameters())
+        want_grads = torch.autograd.grad(want.square().mean(), params)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            got = self.block(self.x)
+        self.assertEqual(got.dtype, torch.bfloat16)
+        self.assertLess((got.float() - want).norm() / want.norm(), 0.01)
+        got_grads = torch.autograd.grad(got.float().square().mean(), params)
+        for g, w in zip(got_grads, want_grads, strict=True):
+            self.assertLess((g - w).norm() / w.norm(), 0.02)
 
 
 class StrikerNetFoldTest(unittest.TestCase):

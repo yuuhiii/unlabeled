@@ -174,8 +174,8 @@ class _PreNormResBlock(nn.Module):
         self.fc2 = _ortho_init(nn.Linear(width, width), gain=0.5)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = F.silu(norm_linear(self.norm, self.fc1, x))
-        return x + self.fc2(h)
+        out = self.fc2(F.silu(norm_linear(self.norm, self.fc1, x)))
+        return x.to(out.dtype) + out
 
 
 class StrikerNet(nn.Module):
