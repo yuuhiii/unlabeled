@@ -151,6 +151,19 @@ def _ortho_init(layer: nn.Linear, gain: float) -> nn.Linear:
     return layer
 
 
+def norm_linear(norm: nn.LayerNorm, linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+    """``linear(norm(x))`` with the norm's scale and shift folded into the weights.
+
+    Same function and same gradients, but the scale and shift gradients come
+    from the weight gradient instead of a reduction over the whole batch.
+    """
+    unit = F.layer_norm(x.to(norm.weight.dtype), norm.normalized_shape, None, None, norm.eps)
+    bias = (linear.weight * norm.bias).sum(dim=1)
+    if linear.bias is not None:
+        bias = bias + linear.bias
+    return F.linear(unit, linear.weight * norm.weight, bias)
+
+
 class _PreNormResBlock(nn.Module):
     """Pre-norm residual MLP block with SiLU activation."""
 
@@ -161,7 +174,7 @@ class _PreNormResBlock(nn.Module):
         self.fc2 = _ortho_init(nn.Linear(width, width), gain=0.5)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = F.silu(self.fc1(self.norm(x)))
+        h = F.silu(norm_linear(self.norm, self.fc1, x))
         return x + self.fc2(h)
 
 
@@ -333,7 +346,7 @@ class StrikerNet(nn.Module):
         ha = h
         for blk in self.actor_blocks:
             ha = blk(ha)
-        logits = self.actor_head(self.actor_norm(ha))
+        logits = norm_linear(self.actor_norm, self.actor_head, ha)
 
         if self.critic_d_model > 0:
             hc = self.critic_fuse(
@@ -343,7 +356,7 @@ class StrikerNet(nn.Module):
             hc = h
         for blk in self.critic_blocks:
             hc = blk(hc)
-        value = self.critic_head(self.critic_norm(hc)).squeeze(-1)
+        value = norm_linear(self.critic_norm, self.critic_head, hc).squeeze(-1)
         return logits, value
 
     def forward(
@@ -361,7 +374,7 @@ class StrikerNet(nn.Module):
         h = self.fuse(torch.cat((self.core_in(core_feat), self.pad_in(pads)), dim=-1))
         for blk in self.actor_blocks:
             h = blk(h)
-        return self.actor_head(self.actor_norm(h))
+        return norm_linear(self.actor_norm, self.actor_head, h)
 
     def act_only(
         self,
@@ -393,7 +406,7 @@ class StrikerNet(nn.Module):
             hc = self.fuse(torch.cat((self.core_in(core_feat), self.pad_in(pads)), dim=-1))
         for blk in self.critic_blocks:
             hc = blk(hc)
-        return self.critic_head(self.critic_norm(hc)).squeeze(-1).float()
+        return norm_linear(self.critic_norm, self.critic_head, hc).squeeze(-1).float()
 
     def act_and_value(
         self,
