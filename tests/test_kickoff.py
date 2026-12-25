@@ -11,11 +11,13 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
-import train_kickoff  # noqa: E402,F401
+import train_giga  # noqa: E402
+import train_kickoff  # noqa: E402
 
 from python.giga_learner import zero_sum_  # noqa: E402
 from python.kickoff_drill import (  # noqa: E402
-    BALL, POS_SCALE, SPAWNS, HalfRateRival, Openers, ball_moved, blue_first, idle_row, spawn_of, touch_reward,
+    BALL, POS_SCALE, SPAWNS, HalfRateRival, Openers, ball_moved, blue_first, clean_arenas, hold_some, idle_row,
+    spawn_of, touch_reward,
 )
 
 
@@ -29,9 +31,34 @@ class KickoffTest(unittest.TestCase):
         self.assertEqual(int(self.openers.at(torch.tensor(0), torch.tensor(999))), int(self.openers.actions[0, -1]))
         self.assertLess(int(self.openers.actions.max()), 123)
 
+    def test_openers_belong_to_one_physics(self) -> None:
+        self.openers.expect("rocketsim")
+        with self.assertRaises(SystemExit):
+            self.openers.expect("real_game")
+        for name, timing in (("speedflips_real.json", (4, 3)), ("speedflips_main_real.json", (8, 7))):
+            real = Openers.load(ROOT / "configs" / name, torch.device("cpu"))
+            real.expect("real_game")
+            self.assertEqual((real.ticks, real.delay), timing)
+            self.assertEqual(real.actions.shape[0], 5)
+
+    def test_defaults_pair_real_physics_with_real_openers(self) -> None:
+        for trainer in (train_kickoff, train_giga):
+            args = trainer.parse_args(["--out", "x", "--soccar", "y"])
+            Openers.load(Path(args.openers), torch.device("cpu")).expect(args.physics)
+
+    def test_held_actions_leave_even_arenas_alone(self) -> None:
+        last, act = torch.zeros((6, 2)), torch.ones((6, 2))
+        self.assertTrue(torch.equal(hold_some(act, last, 0.0), act))
+        always = hold_some(act, last, 1.0)
+        clean = clean_arenas(6, torch.device("cpu"))
+        self.assertEqual(always[clean].tolist(), [[1.0, 1.0]] * 3)
+        self.assertEqual(always[~clean].tolist(), [[0.0, 0.0]] * 3)
+
     def test_handover_waits_for_the_slowest_opener(self) -> None:
-        handover = round(train_kickoff.PLAY_SECONDS * 120 / self.openers.ticks)
-        self.assertGreater(handover, int(self.openers.touch_step.max()) + 5)
+        for name in ("speedflips.json", "speedflips_real.json"):
+            openers = Openers.load(ROOT / "configs" / name, torch.device("cpu"))
+            handover = round(train_kickoff.PLAY_SECONDS * 120 / openers.ticks)
+            self.assertGreater(handover, int(openers.touch_step.max()) + 5)
 
     def test_spawn_outcomes(self) -> None:
         got = train_kickoff.spawn_outcomes(torch.tensor([1.0, 0.0, -1.0, 0.5]), torch.tensor([0, 1, 3, 4]))

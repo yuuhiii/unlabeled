@@ -23,6 +23,7 @@ class Openers:
     touch_step: torch.Tensor  # [5] step whose ticks contain the first touch
     ticks: int
     delay: int
+    physics: str = "rocketsim"
 
     @staticmethod
     def load(path: Path, device: torch.device) -> "Openers":
@@ -31,7 +32,11 @@ class Openers:
         return Openers(
             torch.tensor([o["actions"] for o in rows], device=device),
             torch.tensor([(o["touch_tick"] - 1) // raw["ticks"] for o in rows], device=device),
-            raw["ticks"], raw["delay"])
+            raw["ticks"], raw["delay"], raw.get("physics", "rocketsim"))
+
+    def expect(self, physics: str) -> None:
+        if self.physics != physics:
+            raise SystemExit(f"these openers were searched with {self.physics} physics, the run uses {physics}")
 
     def at(self, spawn: torch.Tensor, step: torch.Tensor) -> torch.Tensor:
         return self.actions[spawn, step.clamp(0, self.actions.shape[1] - 1)]
@@ -64,6 +69,21 @@ def blue_first(kvp: torch.Tensor) -> torch.Tensor:
 def touch_reward(late_steps: torch.Tensor, per_step: float = 0.1) -> torch.Tensor:
     """1 for matching the searched kickoff, ``per_step`` less for every step later."""
     return (1.0 - per_step * late_steps.float()).clamp(0.0, 1.2)
+
+
+def hold_some(act: torch.Tensor, last: torch.Tensor, chance: float) -> torch.Tensor:
+    """Repeat ``last`` for a random few of the rows, like a decision the game got too late.
+
+    Arenas with an even index stay clean, see ``clean_arenas``.
+    """
+    late = torch.rand(act.shape, device=act.device) < chance
+    late[::2] = False
+    return torch.where(late, last, act)
+
+
+def clean_arenas(count: int, device: torch.device) -> torch.Tensor:
+    """Arenas ``hold_some`` never touches; timing statistics read these."""
+    return torch.arange(count, device=device) % 2 == 0
 
 
 class HalfRateRival:

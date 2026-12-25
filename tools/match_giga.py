@@ -75,11 +75,12 @@ def main() -> None:
     p.add_argument("--count", type=int, default=4096)
     p.add_argument("--seconds", type=float, default=60.0, help="game seconds per arena")
     p.add_argument("--seed", type=int, default=99)
+    p.add_argument("--physics", choices=("real_game", "rocketsim"), default="real_game")
     args = p.parse_args()
     device = torch.device("cuda:0")
     torch.manual_seed(args.seed)
     env = RLTrainEnv.from_profile(build_giga_profile(
-        soccar_dir=args.soccar, count=args.count, ticks=TICKS, seed=args.seed, kickoff_only=True))
+        soccar_dir=args.soccar, count=args.count, ticks=TICKS, seed=args.seed, kickoff_only=True), physics=args.physics)
     env.set_action_delay(DELAY)
     env.set_reward_weights(reward_weights(0.0))
     a, b = load_side(args.a, args.a_kickoff, device), load_side(args.b, args.b_kickoff, device)

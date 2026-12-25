@@ -68,7 +68,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--log-interval", type=int, default=10)
     p.add_argument("--max-minutes", type=float, default=0.0)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--openers", default=str(ROOT / "configs" / "speedflips_main.json"))
+    p.add_argument("--openers", default=str(ROOT / "configs" / "speedflips_main_real.json"))
+    p.add_argument("--physics", choices=("real_game", "rocketsim"), default="real_game")
     p.add_argument("--resume", action="store_true")
     return p.parse_args(argv)
 
@@ -125,7 +126,7 @@ class GigaRun:
 
     def _env(self, count: int, seed: int) -> RLTrainEnv:
         env = RLTrainEnv.from_profile(build_giga_profile(
-            soccar_dir=self.args.soccar, count=count, ticks=TICKS, seed=seed))
+            soccar_dir=self.args.soccar, count=count, ticks=TICKS, seed=seed), physics=self.args.physics)
         env.set_action_delay(self.args.delay)
         return env
 
@@ -135,6 +136,7 @@ class GigaRun:
         openers = Openers.load(Path(self.args.openers), self.device)
         if (openers.ticks, openers.delay) != (TICKS, self.args.delay):
             raise SystemExit(f"{self.args.openers} was searched for {openers.ticks} ticks with delay {openers.delay}")
+        openers.expect(self.args.physics)
         return ScriptedKickoffs(openers, self.args.count, self.device)
 
     def _load(self, ckpt: dict[str, Any]) -> None:
@@ -149,7 +151,7 @@ class GigaRun:
 
     def _payload(self) -> dict[str, Any]:
         return {
-            "format_version": 2, "obs_profile": "giga", "ticks": TICKS, "delay": self.args.delay,
+            "format_version": 2, "obs_profile": "giga", "ticks": TICKS, "delay": self.args.delay, "physics": self.args.physics,
             "arch_config": self.model.arch_config(), "model_state_dict": self.learner.ema.state_dict(),
             "update": self.update, "total_agent_steps": self.steps, "elo": self.elo,
         }

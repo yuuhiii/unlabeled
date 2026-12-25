@@ -28,7 +28,7 @@ from python.giga_league import League, copy_state  # noqa: E402
 from python.giga_learner import Learner, StepSettings, zero_sum_  # noqa: E402
 from python.giga_profile import build_giga_profile, reward_weights  # noqa: E402
 from python.kickoff_drill import (  # noqa: E402
-    HalfRateRival, Openers, ball_moved, blue_first, idle_row, spawn_of, touch_reward,
+    HalfRateRival, Openers, ball_moved, blue_first, clean_arenas, hold_some, idle_row, spawn_of, touch_reward,
 )
 from python.rl_trainer import RLTrainEnv  # noqa: E402
 from python.train_tools import RunLogger  # noqa: E402
@@ -45,7 +45,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--out", required=True)
     p.add_argument("--main", default="", help="bot.pt of the main bot; real kickoffs start once it is old enough")
     p.add_argument("--main-min-steps", type=float, default=2e9)
-    p.add_argument("--openers", default=str(ROOT / "configs" / "speedflips.json"))
+    p.add_argument("--openers", default=str(ROOT / "configs" / "speedflips_real.json"))
+    p.add_argument("--physics", choices=("real_game", "rocketsim"), default="real_game")
+    p.add_argument("--hold-chance", type=float, default=0.02,
+                   help="chance per step that a car repeats its last action, in every other arena")
     p.add_argument("--count", type=int, default=4096)
     p.add_argument("--minibatch-size", type=int, default=16384)
     p.add_argument("--lr", type=float, default=1e-4)
@@ -79,9 +82,11 @@ class KickoffRun:
         self.rng = random.Random(args.seed)
         torch.manual_seed(args.seed)
         self.openers = Openers.load(Path(args.openers), self.device)
+        self.openers.expect(args.physics)
         self.ticks = self.openers.ticks
         self.env = RLTrainEnv.from_profile(build_giga_profile(
-            soccar_dir=args.soccar, count=args.count, ticks=self.ticks, seed=args.seed, kickoff_only=True))
+            soccar_dir=args.soccar, count=args.count, ticks=self.ticks, seed=args.seed, kickoff_only=True),
+            physics=args.physics)
         self.env.set_action_delay(self.openers.delay)
         self.env.set_reward_weights(reward_weights(0.0))
         self.model = GigaNet().to(self.device)
@@ -100,6 +105,7 @@ class KickoffRun:
         self.best = self.openers.touch_step.clone()
         self.steps = self.update = 0
         self.playing = False
+        self.new_openers = True
         if args.resume and (self.out / "latest.pt").exists():
             self._load(torch.load(self.out / "latest.pt", map_location=self.device, weights_only=True))
         self.log = RunLogger(self.out / "run.jsonl")
@@ -111,14 +117,18 @@ class KickoffRun:
         self.learner.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         self.steps, self.update = int(ckpt["total_agent_steps"]), int(ckpt["update"])
         self.playing = bool(ckpt["playing"])
-        self.best = ckpt["best_step"].to(self.device)
+        known = ckpt.get("opener_actions")
+        self.new_openers = known is None or not torch.equal(known.to(self.device), self.openers.actions)
+        if not self.new_openers:
+            self.best = ckpt["best_step"].to(self.device)
         self.league.load_state_dict(ckpt["league"])
         self._refresh_main()
 
     def _payload(self) -> dict[str, Any]:
         return {
             "format_version": 2, "obs_profile": "giga", "ticks": self.ticks, "delay": self.openers.delay,
-            "arch_config": self.model.arch_config(), "model_state_dict": self.learner.ema.state_dict(),
+            "physics": self.args.physics, "arch_config": self.model.arch_config(),
+            "model_state_dict": self.learner.ema.state_dict(),
             "update": self.update, "total_agent_steps": self.steps, "takeover_seconds": PLAY_SECONDS,
         }
 
@@ -126,7 +136,7 @@ class KickoffRun:
         td._atomic_save({
             **self._payload(), "live_state_dict": self.model.state_dict(),
             "optimizer_state_dict": self.learner.optimizer.state_dict(), "playing": self.playing,
-            "best_step": self.best, "league": self.league.state_dict(),
+            "best_step": self.best, "opener_actions": self.openers.actions, "league": self.league.state_dict(),
         }, self.out / "latest.pt")
         td._atomic_save(self._payload(), self.out / "bot.pt")
 
@@ -256,7 +266,8 @@ class KickoffRun:
             buf.logp[t].copy_(logp.reshape(n, 2))
             buf.values[t].copy_(value.reshape(n, 2))
             valid[t] = alive[:, None] & seats
-            out = env.step(act)
+            played = act if t == 0 else hold_some(act, played, self.args.hold_chance)
+            out = env.step(played.contiguous())
             kvp = out.obs["kvp"]
             now = alive & (touch == self.play_steps) & ball_moved(kvp) & ~out.done.bool()
             touch = torch.where(now, t, touch)
@@ -291,8 +302,13 @@ class KickoffRun:
     def _kickoff_stats(self, lanes: dict[str, tuple[int, int]], spawn: torch.Tensor, touch: torch.Tensor,
                        first: torch.Tensor, grounded: torch.Tensor, drill: torch.Tensor) -> dict[str, float]:
         late = touch - self.best[spawn[:, 0]]
+        clean = clean_arenas(self.args.count, self.device)
+        held = drill & ~clean
+        drill = drill & clean
         own = first & drill
         named = {
+            "held_on_time_pct": 100.0 * (held & first & (late <= 1)).sum() / held.sum(),
+            "held_touch_pct": 100.0 * (held & first).sum() / held.sum(),
             "on_time_pct": 100.0 * (own & (late <= 1)).sum() / drill.sum(),
             "exact_pct": 100.0 * (own & (late <= 0)).sum() / drill.sum(),
             "touch_pct": 100.0 * own.sum() / drill.sum(),
@@ -310,7 +326,7 @@ class KickoffRun:
         if self.playing:
             lo, hi = lanes["main"]
             named.update(spawn_outcomes(self.outcome[lo:hi], spawn[lo:hi, 0]))
-            named["race_late_ms"] = 1000.0 * self.ticks / 120.0 * late[~drill].float().mean()
+            named["race_late_ms"] = 1000.0 * self.ticks / 120.0 * late[~drill & ~held].float().mean()
         return dict(zip(named, torch.stack([v.float() for v in named.values()]).tolist()))
 
     def _start_playing(self) -> None:
@@ -335,7 +351,7 @@ class KickoffRun:
         return stats
 
     def run(self) -> None:
-        self.learn_openers(None, 1500 if self.update == 0 else 0)
+        self.learn_openers(None, 1500 if self.new_openers else 0)
         start = last_save = time.time()
         solid = 0
         while True:
