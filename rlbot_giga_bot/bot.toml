@@ -1,6 +1,6 @@
 [settings]
-name = "Giga 1v1"
-agent_id = "rlch/giga-1v1"
+name = "GigaBot"
+agent_id = "rlch/gigabot"
 run_command = "python bot.py"
 run_command_linux = "python3 bot.py"
 

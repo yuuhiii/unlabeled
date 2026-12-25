@@ -45,4 +45,4 @@ class GigaBot(Bot):
 
 
 if __name__ == "__main__":
-    GigaBot("rlch/giga-1v1").run(wants_match_communications=False, wants_ball_predictions=False)
+    GigaBot("rlch/gigabot").run(wants_match_communications=False, wants_ball_predictions=False)
