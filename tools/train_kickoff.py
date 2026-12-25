@@ -52,7 +52,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--gamma", type=float, default=0.999)
     p.add_argument("--duty", type=float, default=0.35, help="share of wall time this process may keep the GPU busy")
     p.add_argument("--save-minutes", type=float, default=4.0)
-    p.add_argument("--log-interval", type=int, default=5)
+    p.add_argument("--log-interval", type=int, default=1)
     p.add_argument("--max-minutes", type=float, default=0.0)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--resume", action="store_true")
