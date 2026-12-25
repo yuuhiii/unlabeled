@@ -1,0 +1,11 @@
+[settings]
+name = "Giga 1v1"
+agent_id = "rlch/giga-1v1"
+run_command = "python bot.py"
+run_command_linux = "python3 bot.py"
+
+[details]
+description = "1v1 self-play bot trained on rocketsim_cuda, with a kickoff specialist that opens every round."
+developer = "rlch"
+language = "python"
+tags = ["1v1"]
