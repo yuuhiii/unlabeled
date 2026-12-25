@@ -14,8 +14,8 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = (
-    "rlbot_giga_bot/bot.py", "rlbot_giga_bot/giga_brain.py", "rlbot_giga_bot/bot.toml",
-    "rlbot_giga_bot/requirements.txt", "rlbot_d3_bot/nexto_obs.py", "rlbot_d3_bot/packet_adapter.py",
+    "rlbot_giga_bot/bot.py", "rlbot_giga_bot/giga_brain.py", "rlbot_giga_bot/kickoff_log.py",
+    "rlbot_giga_bot/bot.toml", "rlbot_giga_bot/requirements.txt", "rlbot_d3_bot/nexto_obs.py", "rlbot_d3_bot/packet_adapter.py",
     "python/giga_arch.py", "python/giga_actions.py", "python/rl_arch.py",
 )
 KEYS = ("ticks", "delay", "arch_config", "update", "total_agent_steps", "takeover_seconds")

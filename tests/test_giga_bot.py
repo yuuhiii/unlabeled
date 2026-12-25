@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -18,7 +19,8 @@ sys.path[:0] = [str(ROOT / p) for p in ("rlbot_giga_bot", "rlbot_d3_bot", "pytho
 import export_giga_bot  # noqa: E402
 from giga_actions import build_giga_action_table  # noqa: E402
 from giga_arch import GigaNet  # noqa: E402
-from giga_brain import ActionQueue, Brain, Danger, JumpState, Timing, build_giga_obs, danger, jump_state  # noqa: E402
+from giga_brain import ActionQueue, Brain, Danger, JumpClock, JumpClocks, JumpState, Timing, build_giga_obs, danger  # noqa: E402
+from kickoff_log import HEADER, KEEP_FRAMES, KickoffLog  # noqa: E402
 from test_d3_bot import rand_arena  # noqa: E402
 
 
@@ -76,6 +78,11 @@ class BrainTest(unittest.TestCase):
         self.assertIs(brain.player_at(11), main)
 
     def test_jump_timers_follow_the_simulator(self) -> None:
+        def jump_state(player: NS) -> JumpState:
+            clock = JumpClock()
+            clock.update(0, player)
+            return clock.state(0, player)
+
         car = dict(air_state=2, has_dodged=False, dodge_elapsed=0.0, has_jumped=True, dodge_timeout=1.0)
         self.assertEqual(jump_state(NS(**car)), JumpState(True, 0.25, 0.0, False, False))
         flip = {**car, "air_state": 4, "has_dodged": True, "dodge_elapsed": 0.5, "dodge_timeout": -1.0}
@@ -83,6 +90,34 @@ class BrainTest(unittest.TestCase):
         self.assertFalse(jump_state(NS(**{**flip, "dodge_elapsed": 0.7})).flipping)
         ground = {**car, "air_state": 0, "has_jumped": False, "dodge_elapsed": 0.4, "dodge_timeout": -1.0}
         self.assertEqual(jump_state(NS(**ground)), JumpState())
+
+    def test_ground_contact_and_jump_age_follow_the_simulator(self) -> None:
+        arena = rand_arena(np.random.default_rng(0))
+        arena = replace(arena, cars=tuple(replace(c, on_ground=False) for c in arena.cars))
+        still = NS(air_state=4, has_dodged=False, dodge_elapsed=0.0, has_jumped=False, dodge_timeout=-1.0)
+        clocks, touching, ages = JumpClocks(), [], []
+        for frame, state in enumerate([0] + [1] * 8 + [4] * 3):
+            me = NS(**{**vars(still), "air_state": state, "has_jumped": state != 0, "dodge_timeout": 1.45})
+            seen, jump = clocks.read(100 + frame, arena, (still, me), 1)
+            touching.append(seen.cars[1].on_ground)
+            ages.append(round(jump.since_jump * 120))
+            self.assertFalse(seen.cars[0].on_ground)
+        self.assertEqual(touching[1:], [True] * 5 + [False] * 6)
+        self.assertEqual(ages, [0] * 9 + [1, 2, 3])
+
+    def test_kickoff_clock_starts_when_the_car_leaves(self) -> None:
+        for leaves, first in ((3, 6), (99, 15)):
+            decided: list[int] = []
+            kick = NS(ticks=4, delay=3, takeover_ticks=360)
+            brain = Brain(NS(ticks=8, delay=7, takeover_ticks=0), kick)
+            arena = rand_arena(np.random.default_rng(0))
+            for frame in range(30):
+                kick.act = lambda *_, f=frame: decided.append(f) or np.zeros(8, np.float32)
+                speed = np.array([0.0, 21.0 * max(0, frame - leaves + 1), 0.0], np.float32)
+                view = replace(arena, cars=tuple(replace(c, vel=speed) for c in arena.cars))
+                args = (frame, view, 0, JumpState(), Danger())
+                brain.countdown(*args) if frame == 0 else brain.play(*args, kickoff=True)
+            self.assertEqual(decided[:3], [0, first, first + 4])
 
     def test_timers_land_in_the_trained_slots(self) -> None:
         q, _ = build_giga_obs(rand_arena(np.random.default_rng(0)), 0, JumpState(True, 0.625, 0.325, False, True),
@@ -102,6 +137,22 @@ class BrainTest(unittest.TestCase):
         except ImportError:
             self.skipTest("rlbot is not installed")
         self.assertEqual((int(flat.AirState.OnGround), int(flat.AirState.Jumping)), (0, 1))
+
+
+class KickoffLogTest(unittest.TestCase):
+    def test_writes_each_opening_once(self) -> None:
+        vec = NS(x=1.0, y=2.0, z=3.0)
+        body = NS(location=vec, velocity=vec, angular_velocity=vec, rotation=NS(pitch=0.0, yaw=0.0, roll=0.0))
+        car = NS(physics=body, hitbox=NS(length=118.0, width=84.0, height=36.0), boost=33.0, air_state=0,
+                 has_jumped=False, has_dodged=False, has_double_jumped=False, dodge_timeout=-1.0, dodge_elapsed=0.0,
+                 is_supersonic=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = KickoffLog(Path(tmp) / "kickoffs.csv")
+            for frame in range(2 * KEEP_FRAMES):
+                log.add(frame, 3, frame % KEEP_FRAMES < 5, (car, car), body, np.zeros(8, np.float32))
+            rows = [line.split(",") for line in log.path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual({len(row) for row in rows}, {len(HEADER)})
+        self.assertEqual([row[0] for row in rows[1:]], ["0"] * (KEEP_FRAMES - 4))
 
 
 class ExportTest(unittest.TestCase):

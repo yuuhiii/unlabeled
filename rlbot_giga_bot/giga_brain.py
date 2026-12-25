@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,9 @@ TICK_RATE = 120
 DODGE_WINDOW = 1.25
 FLIP_SECONDS = 0.65
 AIR_STATE_JUMPING = 1
+WHEEL_CONTACT_TICKS = 5
+START_WAIT_TICKS = 12
+MOVING_SPEED = 10.0
 
 Decide = Callable[[np.ndarray], np.ndarray]
 
@@ -37,19 +40,70 @@ class JumpState:
     flipping: bool = False
 
 
-def jump_state(player: Any) -> JumpState:
-    """Simulator-style jump and flip timers of an RLBot player."""
-    grounded = int(player.air_state) == 0
-    flipped = bool(player.has_dodged) and not grounded
-    elapsed = float(player.dodge_elapsed) if flipped else 0.0
-    left = float(player.dodge_timeout)
-    return JumpState(
-        has_jumped=bool(player.has_jumped),
-        since_jump=max(0.0, DODGE_WINDOW - left) if player.has_jumped and left >= 0.0 else 0.0,
-        since_flip=elapsed,
-        jumping=int(player.air_state) == AIR_STATE_JUMPING,
-        flipping=flipped and elapsed < FLIP_SECONDS,
-    )
+class JumpClock:
+    """Follows one car's jump by frame number.
+
+    The game calls a car airborne on the first tick of a jump. The simulator
+    waits until the wheels lose contact, and starts its jump timer only once
+    the jump force ends.
+    """
+
+    def __init__(self) -> None:
+        self._from_ground = False
+        self._began: int | None = None
+        self._last_jumping: int | None = None
+
+    def update(self, frame: int, player: Any) -> None:
+        state = int(player.air_state)
+        if state == AIR_STATE_JUMPING:
+            if self._began is None:
+                self._began = frame
+            self._last_jumping = frame
+            return
+        self._began = None
+        self._from_ground = state == 0
+        if state == 0 or not player.has_jumped:
+            self._last_jumping = None
+
+    def wheels_touch(self, frame: int) -> bool:
+        return self._from_ground and self._began is not None and frame - self._began < WHEEL_CONTACT_TICKS
+
+    def since_jump(self, frame: int, player: Any) -> float:
+        if not player.has_jumped or self._began is not None:
+            return 0.0
+        if self._last_jumping is not None:
+            return min((frame - self._last_jumping) / TICK_RATE, DODGE_WINDOW)
+        left = float(player.dodge_timeout)
+        return max(0.0, DODGE_WINDOW - left) if left >= 0.0 else 0.0
+
+    def state(self, frame: int, player: Any) -> JumpState:
+        """Simulator-style jump and flip timers of an RLBot player."""
+        flipped = bool(player.has_dodged) and int(player.air_state) != 0
+        elapsed = float(player.dodge_elapsed) if flipped else 0.0
+        return JumpState(
+            has_jumped=bool(player.has_jumped),
+            since_jump=self.since_jump(frame, player),
+            since_flip=elapsed,
+            jumping=self._began is not None,
+            flipping=flipped and elapsed < FLIP_SECONDS,
+        )
+
+
+class JumpClocks:
+    """Jump clocks of the ``(blue, orange)`` cars."""
+
+    def __init__(self) -> None:
+        self.clocks = (JumpClock(), JumpClock())
+
+    def read(
+        self, frame: int, arena: ArenaObs, players: tuple[Any, Any], seat: int
+    ) -> tuple[ArenaObs, JumpState]:
+        """Arena with simulator-style ground contact, and the jump timers of ``seat``."""
+        cars = []
+        for clock, car, player in zip(self.clocks, arena.cars, players, strict=True):
+            clock.update(frame, player)
+            cars.append(replace(car, on_ground=car.on_ground or clock.wheels_touch(frame)))
+        return replace(arena, cars=(cars[0], cars[1])), self.clocks[seat].state(frame, players[seat])
 
 
 @dataclass(frozen=True)
@@ -150,6 +204,7 @@ class Brain:
         self.main, self.kickoff, self.stochastic = main, kickoff, stochastic
         self.queue = ActionQueue()
         self._go: int | None = None
+        self._start_by: int | None = None
 
     @classmethod
     def load(cls, path: Path, stochastic: bool = False) -> "Brain":
@@ -159,7 +214,7 @@ class Brain:
 
     def reset(self) -> None:
         self.queue.reset()
-        self._go = None
+        self._go = self._start_by = None
 
     def player_at(self, frame: int) -> Player:
         if self.kickoff and self._go is not None and frame - self._go < self.kickoff.takeover_ticks:
@@ -167,14 +222,26 @@ class Brain:
         return self.main
 
     def countdown(self, frame: int, arena: ArenaObs, seat: int, jump: JumpState, demo: Danger) -> np.ndarray:
-        self._go = frame
+        self._go, self._start_by = frame, frame + START_WAIT_TICKS
         return self._run(self.queue.prepare, frame, arena, seat, jump, demo)
+
+    def _still_waiting(self, frame: int, arena: ArenaObs, seat: int) -> bool:
+        """The car leaves its spot some frames after the countdown ends; the kickoff clock starts there."""
+        if self._start_by is None:
+            return False
+        if frame < self._start_by and float(np.linalg.norm(arena.cars[seat].vel[:2])) < MOVING_SPEED:
+            return True
+        self._start_by = None
+        return False
 
     def play(
         self, frame: int, arena: ArenaObs, seat: int, jump: JumpState, demo: Danger, kickoff: bool
     ) -> np.ndarray:
         if kickoff and self._go is None:
             self._go = frame
+        if self._still_waiting(frame, arena, seat):
+            self._go = frame
+            return self._run(self.queue.prepare, frame, arena, seat, jump, demo)
         return self._run(self.queue.step, frame, arena, seat, jump, demo)
 
     def _run(
