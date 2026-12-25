@@ -18,7 +18,7 @@ from train_giga import match_win_pct  # noqa: E402
 
 from python.giga_arch import GigaNet  # noqa: E402
 from python.giga_league import League, copy_state, elo_gap  # noqa: E402
-from python.giga_learner import Learner, Ramp, StepSettings, zero_sum_  # noqa: E402
+from python.giga_learner import Learner, Ramp, SafePoint, StepSettings, zero_sum_  # noqa: E402
 from python.giga_profile import build_giga_profile, giga_obs_spec, reset_weights, reward_weights  # noqa: E402
 from python.giga_stats import TOKEN_DIM, demo_stats, demo_threats, goal_split, rollout_stats  # noqa: E402
 
@@ -133,6 +133,31 @@ class LearnerTest(unittest.TestCase):
         capped = learner.update(buf, StepSettings(0.99, 0.95, 0.01, 0.5, max_kl=-1.0))
         self.assertGreater(free["opt_steps"], 2.0)
         self.assertEqual(capped["opt_steps"], 1.0)
+
+    def test_safe_point_returns_to_the_last_solid_weights(self) -> None:
+        learner = Learner(_net(), lr=1e-3, minibatch_size=64, amp_dtype=None, graphed=False)
+        safe = SafePoint(learner, floor=90.0, solid=97.0, streak=2)
+
+        def shift(by: float) -> None:
+            with torch.no_grad():
+                for net in (learner.model, learner.ema):
+                    for p in net.parameters():
+                        p.add_(by)
+
+        def weights(net: GigaNet) -> torch.Tensor:
+            return torch.cat([p.detach().flatten() for p in net.parameters()])
+
+        shift(0.1)
+        self.assertFalse(safe.watch(99.0))
+        self.assertFalse(safe.watch(99.0))
+        good = weights(learner.ema)
+        shift(0.1)
+        self.assertFalse(safe.watch(99.0))
+        self.assertFalse(safe.watch(93.0))
+        self.assertFalse(safe.watch(99.0))
+        self.assertTrue(safe.watch(46.0))
+        self.assertTrue(torch.equal(weights(learner.ema), good))
+        self.assertTrue(torch.equal(weights(learner.model), good))
 
     def test_ema_keeps_no_autograd_history(self) -> None:
         net = _net()

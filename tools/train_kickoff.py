@@ -25,7 +25,7 @@ import train_d3_1v1 as td  # noqa: E402
 
 from python.giga_arch import GigaNet, actor_parameters  # noqa: E402
 from python.giga_league import League, copy_state  # noqa: E402
-from python.giga_learner import Learner, StepSettings, zero_sum_  # noqa: E402
+from python.giga_learner import Learner, SafePoint, StepSettings, zero_sum_  # noqa: E402
 from python.giga_profile import build_giga_profile, reward_weights  # noqa: E402
 from python.kickoff_drill import (  # noqa: E402
     HalfRateRival, Openers, ball_moved, blue_first, clean_arenas, hold_some, idle_row, spawn_of, touch_reward,
@@ -204,15 +204,15 @@ class KickoffRun:
         return float(loss), float(hit)
 
     def learn_openers(self, teacher: GigaNet | None, iterations: int) -> None:
-        self.lesson = self.teach(teacher)
-        steps = [int(x) for x in self.lesson["touch_steps"].tolist()]
-        on_time = float(self.lesson["on_time"])
+        lesson = self.teach(teacher)
+        steps = [int(x) for x in lesson["touch_steps"].tolist()]
+        on_time = float(lesson["on_time"])
         if on_time < 0.5:
             raise SystemExit(f"teacher reaches the ball on time in only {on_time:.1%} of kickoffs: {steps}")
-        loss, hit = self.clone(self.lesson, iterations)
+        loss, hit = self.clone(lesson, iterations)
         self.learner.ema.load_state_dict(self.model.state_dict())
         self.log.log("clone", self.update, self.steps, teacher_on_time=on_time, teacher_touch_steps=steps,
-                     loss=loss, accuracy=hit, rows=int(self.lesson["act"].numel()))
+                     loss=loss, accuracy=hit, rows=int(lesson["act"].numel()))
         print(f"[clone] teacher on time {on_time:.3f} steps {steps} loss {loss:.4f} accuracy {hit:.4f}", flush=True)
 
     def _lanes(self) -> dict[str, tuple[int, int]]:
@@ -335,6 +335,7 @@ class KickoffRun:
         teacher.load_state_dict(self.learner.ema.state_dict())
         self.model.load_state_dict(self.main_net.state_dict())
         self.learn_openers(teacher, 1500)
+        self.safe.keep()
         self.playing = True
         self.log.log("phase", self.update, self.steps, phase="real kickoffs", main_steps=self.main_steps)
 
@@ -345,13 +346,13 @@ class KickoffRun:
         stats.update(self.learner.update(
             self.buf, StepSettings(self.args.gamma, 0.95, self.args.ent_coef, 0.4, max_kl=self.args.max_kl), duels))
         self.update += 1
-        stats["clone_loss"] = 0.0
-        if stats["on_time_pct"] < 90.0:
-            stats["clone_loss"], _ = self.clone(self.lesson, 4)
+        stats["restored"] = float(self.safe.watch(stats["on_time_pct"]))
         return stats
 
     def run(self) -> None:
-        self.learn_openers(None, 1500 if self.new_openers else 0)
+        if self.new_openers:
+            self.learn_openers(None, 1500)
+        self.safe = SafePoint(self.learner, floor=90.0, solid=97.0)
         start = last_save = time.time()
         solid = 0
         while True:
@@ -367,7 +368,7 @@ class KickoffRun:
                              main_steps=self.main_steps, **stats)
                 print(f"[{self.update}] {self.steps / 1e6:.0f}M " + " ".join(
                     f"{k}={stats[k]:.4g}" for k in ("on_time_pct", "exact_pct", "late_ms", "ent", "kl", "vf",
-                                                    "explained_var", "clone_loss", "outcome_main", "first_touch_main_pct")
+                                                    "explained_var", "restored", "outcome_main", "first_touch_main_pct")
                     if k in stats) + f" busy={busy:.2f}", flush=True)
             solid = solid + 1 if stats["on_time_pct"] >= 95.0 else 0
             if self.update % 50 == 0:

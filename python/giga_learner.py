@@ -120,3 +120,28 @@ class Learner:
         out["kept_share"] = kept.numel() / rows.numel()
         out["opt_steps"] = float(done)
         return out
+
+
+class SafePoint:
+    """Averaged weights from the last solid stretch, to return to when a skill collapses."""
+
+    def __init__(self, learner: Learner, *, floor: float, solid: float, streak: int = 10) -> None:
+        self.learner = learner
+        self.floor, self.solid, self.streak = floor, solid, streak
+        self.keep()
+
+    def keep(self) -> None:
+        self.run = 0
+        self.state = {k: v.detach().clone() for k, v in self.learner.ema.state_dict().items()}
+
+    def watch(self, score: float) -> bool:
+        """Remember or restore after an update; True when the weights were put back."""
+        if score < self.floor:
+            self.learner.model.load_state_dict(self.state)
+            self.learner.ema.load_state_dict(self.state)
+            self.run = 0
+            return True
+        self.run = self.run + 1 if score >= self.solid else 0
+        if self.run >= self.streak:
+            self.keep()
+        return False
