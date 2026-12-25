@@ -20,7 +20,7 @@ from python.giga_arch import GigaNet  # noqa: E402
 from python.giga_league import League, copy_state, elo_gap  # noqa: E402
 from python.giga_learner import Learner, Ramp, StepSettings, zero_sum_  # noqa: E402
 from python.giga_profile import build_giga_profile, giga_obs_spec, reset_weights, reward_weights  # noqa: E402
-from python.giga_stats import demo_stats, demo_threats, goal_split, rollout_stats  # noqa: E402
+from python.giga_stats import TOKEN_DIM, demo_stats, demo_threats, goal_split, rollout_stats  # noqa: E402
 
 
 def _net() -> GigaNet:
@@ -202,6 +202,15 @@ class StatsTest(unittest.TestCase):
         net = _net()
         stats = rollout_stats(_rollout(net), net.action_table, stride=1)
         self.assertGreaterEqual(stats["hold_boost_pct"], 0.0)
+
+    def test_ball_idle_counts_only_a_resting_ball(self) -> None:
+        net = _net()
+        buf = _rollout(net)
+        ball_velocity = slice(2 * TOKEN_DIM + 8, 2 * TOKEN_DIM + 11)
+        buf.kvp[..., ball_velocity] = 1.0
+        buf.kvp[0, :, :, ball_velocity] = 0.0
+        stats = rollout_stats(buf, net.action_table, stride=1)
+        self.assertAlmostEqual(stats["ball_idle_pct"], 100.0 / len(buf.kvp), places=3)
 
 
 if __name__ == "__main__":

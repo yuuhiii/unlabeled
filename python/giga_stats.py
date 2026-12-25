@@ -12,6 +12,7 @@ SPEED_SCALE = 2300.0
 OPPONENT_SEAT_TOKENS = (1, 0)
 TOKEN_DIM = 24
 SUPERSONIC = 2200.0
+BALL_AT_REST = 50.0
 THREAT_RANGE, THREAT_MISS, THREAT_SECONDS = 2500.0, 180.0, 1.0
 
 
@@ -25,6 +26,7 @@ def rollout_stats(buf: Any, action_table: torch.Tensor, stride: int = 8) -> dict
     ball = kvp[..., 2 * TOKEN_DIM + 5 : 2 * TOKEN_DIM + 8].norm(dim=-1) * SPEED_SCALE
     other = kvp[..., TOKEN_DIM + 5 : TOKEN_DIM + 8].norm(dim=-1) * SPEED_SCALE
     ball_z = (kvp[..., 2 * TOKEN_DIM + 7] + q[..., 7]) * SPEED_SCALE
+    ball_speed = kvp[..., 2 * TOKEN_DIM + 8 : 2 * TOKEN_DIM + 11].norm(dim=-1) * SPEED_SCALE
     airborne = q[..., 22] < 0.5
     named = {
         "speed": speed.mean(), "supersonic_pct": 100.0 * (speed > 2200.0).float().mean(),
@@ -33,6 +35,7 @@ def rollout_stats(buf: Any, action_table: torch.Tensor, stride: int = 8) -> dict
         "ball_dist": ball.mean(), "opponent_dist": other.mean(),
         "cars_close_pct": 100.0 * (other < 400.0).float().mean(),
         "ball_high_pct": 100.0 * (ball_z > 500.0).float().mean(),
+        "ball_idle_pct": 100.0 * (ball_speed < BALL_AT_REST).float().mean(),
         "hold_boost_pct": 100.0 * act[..., 6].mean(), "hold_jump_pct": 100.0 * act[..., 5].mean(),
         "powerslide_pct": 100.0 * (act[..., 7] * ~airborne).sum() / (~airborne).sum().clamp(min=1),
     }
