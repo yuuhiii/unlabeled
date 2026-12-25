@@ -18,7 +18,7 @@ sys.path[:0] = [str(ROOT / p) for p in ("rlbot_giga_bot", "rlbot_d3_bot", "pytho
 import export_giga_bot  # noqa: E402
 from giga_actions import build_giga_action_table  # noqa: E402
 from giga_arch import GigaNet  # noqa: E402
-from giga_brain import ActionQueue, Brain, JumpState, Timing, build_giga_obs, jump_state  # noqa: E402
+from giga_brain import ActionQueue, Brain, Danger, JumpState, Timing, build_giga_obs, danger, jump_state  # noqa: E402
 from test_d3_bot import rand_arena  # noqa: E402
 
 
@@ -86,8 +86,15 @@ class BrainTest(unittest.TestCase):
 
     def test_timers_land_in_the_trained_slots(self) -> None:
         q, _ = build_giga_obs(rand_arena(np.random.default_rng(0)), 0, JumpState(True, 0.625, 0.325, False, True),
-                              np.zeros(8, np.float32))
+                              Danger(), np.zeros(8, np.float32))
         np.testing.assert_allclose(q[:5], [1.0, 0.5, 0.5, 0.0, 1.0], rtol=1e-6)
+
+    def test_demo_state_lands_in_the_trained_slots(self) -> None:
+        demo = danger(NS(demolished_timeout=-1.0, is_supersonic=True), NS(demolished_timeout=1.5, is_supersonic=False))
+        for seat, gone in ((0, 0.0), (1, 0.5)):
+            q, kv = build_giga_obs(rand_arena(np.random.default_rng(0)), seat, JumpState(), demo, np.zeros(8, np.float32))
+            self.assertEqual(q[21], gone)
+            self.assertEqual((kv[:2, 21].tolist(), kv[:2, 3].tolist()), ([0.0, 0.5], [1.0, 0.0]))
 
     def test_air_states_match_rlbot(self) -> None:
         try:
@@ -107,7 +114,7 @@ class ExportTest(unittest.TestCase):
             done = subprocess.run([sys.executable, "-c", code], cwd=out, capture_output=True, text=True, check=False)
             self.assertEqual(done.stdout.split(), ["8", "7", "4", "480"], done.stderr)
             arena = rand_arena(np.random.default_rng(3))
-            action = Brain.load(out / "model.pt").countdown(0, arena, 0, JumpState())
+            action = Brain.load(out / "model.pt").countdown(0, arena, 0, JumpState(), Danger())
             self.assertEqual(action.shape, (8,))
 
     def test_other_bots_are_refused(self) -> None:

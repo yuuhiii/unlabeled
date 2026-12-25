@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from python.giga_actions import build_giga_action_table
-from python.giga_arch import FLIP_AGE_SCALE, JUMP_AGE_SCALE
+from python.giga_arch import DEMOED, FLIP_AGE_SCALE, JUMP_AGE_SCALE, NEXTO_KV_DIM, RESPAWN_SCALE, TOKEN_SUPERSONIC
 from python.rewards.state import with_state_output
 from python.rl_profile import TrainingProfile
 from python.rl_schema import ResetScenario, ResetSpec, RewardSpec, RewardTerm, make_obs_profile
@@ -29,13 +29,21 @@ def reset_weights(kickoff: float) -> list[float]:
     return [kickoff, *((1.0 - kickoff) * w for w in SKILL_RESETS)]
 
 
+def _car_field(source: str, slot: int, name: str, scale: float) -> dict[str, Any]:
+    return {"source": source, "property": name, "slot": slot, "scale": scale, "bias": 0.0, "flags": 0}
+
+
 def giga_obs_spec(with_state: bool = False) -> dict[str, Any]:
-    """Packed Nexto layout with jump and flip timers in the five constant ``q`` slots."""
+    """Packed Nexto layout plus jump and flip timers, respawn countdowns and supersonic flags."""
     spec = make_obs_profile("nexto_packed")
     fields = spec["sections"][0]["fields"]
     for slot, (name, scale) in enumerate(JUMP_FIELDS):
-        fields[slot] = {"source": "self_car", "property": name, "slot": 0, "scale": scale,
-                        "bias": 0.0, "flags": 0}
+        fields[slot] = _car_field("self_car", 0, name, scale)
+    fields[DEMOED] = _car_field("self_car", 0, "respawn_timer", RESPAWN_SCALE)
+    tokens = spec["sections"][2]["fields"]
+    for car in (0, 1):
+        tokens[car * NEXTO_KV_DIM + DEMOED] = _car_field("car_slot", car, "respawn_timer", RESPAWN_SCALE)
+        tokens[car * NEXTO_KV_DIM + TOKEN_SUPERSONIC] = _car_field("car_slot", car, "is_supersonic", 1.0)
     return with_state_output(spec) if with_state else spec
 
 

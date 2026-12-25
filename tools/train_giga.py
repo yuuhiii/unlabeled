@@ -26,7 +26,7 @@ from python.giga_arch import GigaNet, actor_parameters  # noqa: E402
 from python.giga_league import League, Past, copy_state, elo_gap  # noqa: E402
 from python.giga_learner import Learner, Ramp, StepSettings  # noqa: E402
 from python.giga_profile import build_giga_profile, reset_weights, reward_weights  # noqa: E402
-from python.giga_stats import goal_split, rollout_stats  # noqa: E402
+from python.giga_stats import demo_stats, goal_split, rollout_stats  # noqa: E402
 from python.kickoff_drill import Openers  # noqa: E402
 from python.rl_trainer import RLTrainEnv  # noqa: E402
 from python.scripted_kickoffs import ScriptedKickoffs  # noqa: E402
@@ -268,6 +268,7 @@ class GigaRun:
                 raise SystemExit(FAILED)
             if self.update % self.args.log_interval == 0:
                 stats.update(rollout_stats(self.buf, self.model.action_table))
+                stats.update(demo_stats(self.buf.q, TICKS / 120.0))
                 stats["gpu_gb"] = torch.cuda.max_memory_allocated() / 2**30
                 self.log.log("train", self.update, self.steps, elo=self.elo,
                              past_shares=[round(p.share, 3) for p in self.league.pasts], **stats)

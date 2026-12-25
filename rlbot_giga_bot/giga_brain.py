@@ -15,7 +15,8 @@ import numpy as np
 import torch
 
 from giga_arch import (
-    FLIP_AGE_SCALE, JUMP_AGE_SCALE, Q_FLIP_AGE, Q_HAS_JUMPED, Q_IS_FLIPPING, Q_IS_JUMPING, Q_JUMP_AGE, GigaNet,
+    DEMOED, FLIP_AGE_SCALE, JUMP_AGE_SCALE, Q_FLIP_AGE, Q_HAS_JUMPED, Q_IS_FLIPPING, Q_IS_JUMPING, Q_JUMP_AGE,
+    RESPAWN_SCALE, TOKEN_SUPERSONIC, GigaNet,
 )
 from nexto_obs import ArenaObs, build_obs
 
@@ -51,8 +52,22 @@ def jump_state(player: Any) -> JumpState:
     )
 
 
+@dataclass(frozen=True)
+class Danger:
+    """Demo state of the ``(blue, orange)`` cars."""
+
+    respawn: tuple[float, float] = (0.0, 0.0)
+    supersonic: tuple[bool, bool] = (False, False)
+
+
+def danger(blue: Any, orange: Any) -> Danger:
+    cars = (blue, orange)
+    respawn = tuple(max(0.0, float(c.demolished_timeout)) for c in cars)
+    return Danger(respawn, tuple(bool(c.is_supersonic) for c in cars))
+
+
 def build_giga_obs(
-    arena: ArenaObs, seat: int, jump: JumpState, prev_action: np.ndarray
+    arena: ArenaObs, seat: int, jump: JumpState, demo: Danger, prev_action: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     q, kv = build_obs(arena, seat, prev_action)
     q[Q_HAS_JUMPED] = float(jump.has_jumped)
@@ -60,6 +75,9 @@ def build_giga_obs(
     q[Q_FLIP_AGE] = jump.since_flip * FLIP_AGE_SCALE
     q[Q_IS_JUMPING] = float(jump.jumping)
     q[Q_IS_FLIPPING] = float(jump.flipping)
+    kv[:2, DEMOED] = np.asarray(demo.respawn) * RESPAWN_SCALE
+    kv[:2, TOKEN_SUPERSONIC] = demo.supersonic
+    q[DEMOED] = kv[seat, DEMOED]
     return q, kv
 
 
@@ -148,22 +166,24 @@ class Brain:
             return self.kickoff
         return self.main
 
-    def countdown(self, frame: int, arena: ArenaObs, seat: int, jump: JumpState) -> np.ndarray:
+    def countdown(self, frame: int, arena: ArenaObs, seat: int, jump: JumpState, demo: Danger) -> np.ndarray:
         self._go = frame
-        return self._run(self.queue.prepare, frame, arena, seat, jump)
+        return self._run(self.queue.prepare, frame, arena, seat, jump, demo)
 
-    def play(self, frame: int, arena: ArenaObs, seat: int, jump: JumpState, kickoff: bool) -> np.ndarray:
+    def play(
+        self, frame: int, arena: ArenaObs, seat: int, jump: JumpState, demo: Danger, kickoff: bool
+    ) -> np.ndarray:
         if kickoff and self._go is None:
             self._go = frame
-        return self._run(self.queue.step, frame, arena, seat, jump)
+        return self._run(self.queue.step, frame, arena, seat, jump, demo)
 
     def _run(
         self, advance: Callable[[int, Timing, Decide], np.ndarray], frame: int, arena: ArenaObs, seat: int,
-        jump: JumpState,
+        jump: JumpState, demo: Danger,
     ) -> np.ndarray:
         player = self.player_at(frame)
 
         def decide(previous: np.ndarray) -> np.ndarray:
-            return player.act(*build_giga_obs(arena, seat, jump, previous), self.stochastic)
+            return player.act(*build_giga_obs(arena, seat, jump, demo, previous), self.stochastic)
 
         return advance(frame, Timing(player.ticks, player.delay), decide)

@@ -20,7 +20,7 @@ from python.giga_arch import GigaNet  # noqa: E402
 from python.giga_league import League, copy_state, elo_gap  # noqa: E402
 from python.giga_learner import Learner, Ramp, StepSettings, zero_sum_  # noqa: E402
 from python.giga_profile import build_giga_profile, giga_obs_spec, reset_weights, reward_weights  # noqa: E402
-from python.giga_stats import goal_split, rollout_stats  # noqa: E402
+from python.giga_stats import demo_stats, demo_threats, goal_split, rollout_stats  # noqa: E402
 
 
 def _net() -> GigaNet:
@@ -47,12 +47,18 @@ def _rollout(net: GigaNet, t: int = 8, n: int = 32) -> td.RolloutStorage:
 
 
 class ProfileTest(unittest.TestCase):
-    def test_jump_fields_replace_only_the_constant_slots(self) -> None:
+    def test_only_jump_and_respawn_fields_change(self) -> None:
         from python.rl_schema import make_obs_profile
         base = make_obs_profile("nexto_packed")["sections"][0]["fields"]
         ours = giga_obs_spec()["sections"][0]["fields"]
-        self.assertEqual(ours[5:], base[5:])
+        self.assertEqual([i for i, (a, b) in enumerate(zip(ours, base)) if a != b], [0, 1, 2, 3, 4, 21])
         self.assertEqual(ours[2]["property"], "flip_time")
+
+    def test_demo_state_is_visible(self) -> None:
+        q, tokens = (giga_obs_spec()["sections"][i]["fields"] for i in (0, 2))
+        self.assertEqual([f["property"] for f in (q[21], tokens[21], tokens[45])], ["respawn_timer"] * 3)
+        self.assertEqual([(tokens[i]["property"], tokens[i]["slot"]) for i in (3, 27)],
+                         [("is_supersonic", 0), ("is_supersonic", 1)])
 
     def test_profiles_validate(self) -> None:
         for kickoff_only in (False, True):
@@ -146,6 +152,21 @@ class LearnerTest(unittest.TestCase):
 
 
 class StatsTest(unittest.TestCase):
+    def test_demo_threats_and_outcomes(self) -> None:
+        q = torch.zeros(32, 3, 2, 32)
+        t = torch.arange(32) / 15.0
+        q[:, :, 1, 6] = ((1500.0 - 2300.0 * (t - 0.2).clamp(min=0.0)) / -2300.0)[:, None]
+        q[4:, :, 1, 9] = 1.0
+        q[:, 2, 0, 5] = 1000.0 / 2300.0
+        q[13:, 0, 0, 21] = 1.0
+        threat = demo_threats(q)
+        self.assertTrue(threat[5, :2, 0].all())
+        self.assertFalse(threat[:4].any() or threat[:, 2].any() or threat[:, :, 1].any())
+        stats = demo_stats(q, 1.0 / 15.0)
+        self.assertAlmostEqual(stats["demo_survived_pct"], 50.0)
+        self.assertAlmostEqual(stats["demos_per_min"], 1.0 / (31 * 3 / 15.0 / 60.0), places=4)
+        self.assertNotIn("demo_survived_pct", demo_stats(torch.zeros(32, 3, 2, 32), 1.0 / 15.0))
+
     def test_goal_split_and_rollout_stats(self) -> None:
         rewards = torch.tensor([[[1.0, -1.0], [-1.0, 1.0], [0.1, 0.0]]])
         done = torch.tensor([[1, 1, 0]], dtype=torch.uint8)

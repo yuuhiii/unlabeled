@@ -10,8 +10,8 @@ import torch
 from rlbot import flat
 from rlbot.managers import Bot
 
-from giga_brain import Brain, jump_state
-from packet_adapter import arena_from_packet, pad_order_from_field
+from giga_brain import Brain, danger, jump_state
+from packet_adapter import arena_from_packet, pad_order_from_field, seat_players
 
 MODEL_PATH = Path(__file__).resolve().with_name("model.pt")
 PLAY_PHASES = (flat.MatchPhase.Kickoff, flat.MatchPhase.Active)
@@ -38,9 +38,10 @@ class GigaBot(Bot):
             return flat.ControllerState()
         arena = arena_from_packet(packet, self.index, self.pad_order)
         jump = jump_state(packet.players[self.index])
+        demo = danger(*(packet.players[i] for i in seat_players(packet, self.index)))
         if counting:
-            return controller(self.brain.countdown(frame, arena, self.team, jump))
-        return controller(self.brain.play(frame, arena, self.team, jump, phase == flat.MatchPhase.Kickoff))
+            return controller(self.brain.countdown(frame, arena, self.team, jump, demo))
+        return controller(self.brain.play(frame, arena, self.team, jump, demo, phase == flat.MatchPhase.Kickoff))
 
 
 if __name__ == "__main__":

@@ -25,8 +25,12 @@ except ModuleNotFoundError:
 Q_HAS_JUMPED, Q_JUMP_AGE, Q_FLIP_AGE, Q_IS_JUMPING, Q_IS_FLIPPING = range(5)
 Q_SELF_X = 5
 Q_HAS_FLIP = 23
+DEMOED = 21
+TOKEN_SUPERSONIC = 3
+OBS_VERSION = 2
 JUMP_AGE_SCALE = 1.0 / 1.25
 FLIP_AGE_SCALE = 1.0 / 0.65
+RESPAWN_SCALE = 1.0 / 3.0
 MIRRORED_BODY = (5, 8, 11, 14, 18, 19)
 MIRRORED_PREV_ACTION = (25, 27, 28)
 MIRROR_PADS = (
@@ -52,6 +56,18 @@ def _mirror_layout() -> tuple[torch.Tensor, torch.Tensor]:
         _signs(fields, (0,)).repeat(NUM_PADS),
     ))
     return order, sign
+
+
+def _upgrade_state(module: nn.Module, state: dict[str, Any], prefix: str, *_: Any) -> None:
+    """Version 1 fed a constant zero where cars now report supersonic, so those weights were never trained."""
+    if prefix + "obs_version" in state:
+        return
+    columns = [NEXTO_Q_DIM + car * NEXTO_KV_DIM + TOKEN_SUPERSONIC for car in (0, 1)]
+    for name in ("core_in.0.weight", "critic_core_in.0.weight"):
+        weight = state[prefix + name].clone()
+        weight[:, columns] = 0.0
+        state[prefix + name] = weight
+    state[prefix + "obs_version"] = torch.tensor(OBS_VERSION)
 
 
 class GigaNet(StrikerNet):
@@ -96,6 +112,8 @@ class GigaNet(StrikerNet):
         self.register_buffer("kvp_sign", kvp_sign, persistent=False)
         self.register_buffer("bin_edges", edges, persistent=False)
         self.register_buffer("bin_centers", 0.5 * (edges[1:] + edges[:-1]), persistent=False)
+        self.register_buffer("obs_version", torch.tensor(OBS_VERSION))
+        self.register_load_state_dict_pre_hook(_upgrade_state)
 
     def arch_config(self) -> dict[str, Any]:
         cfg = super().arch_config()

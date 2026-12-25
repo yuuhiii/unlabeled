@@ -95,6 +95,22 @@ class GigaNetTest(unittest.TestCase):
         torch.testing.assert_close(net.actor_logits(obs), logits)
         torch.testing.assert_close(net.forward_value(obs), value)
 
+    def test_old_weights_ignore_the_new_inputs_until_trained(self) -> None:
+        old = GigaNet()
+        state = {k: v for k, v in old.state_dict().items() if k != "obs_version"}
+        new = GigaNet()
+        new.load_state_dict(state)
+        q, kvp = torch.randn(16, 32), torch.randn(16, 242)
+        kvp[:, 0], kvp[:, 24] = 1.0, 0.0
+        kvp[:, [3, 27]] = 0.0
+        want = old.forward_all({"q": q, "kvp": kvp})
+        kvp[:, [3, 27]] = 1.0
+        for a, b in zip(want, new.forward_all({"q": q, "kvp": kvp})):
+            torch.testing.assert_close(a, b)
+        again = GigaNet()
+        again.load_state_dict(old.state_dict())
+        self.assertGreater(again.core_in[0].weight[:, [35, 59]].abs().sum().item(), 0.0)
+
     def test_config_round_trip(self) -> None:
         net = _small_net()
         again = GigaNet.from_arch_config(net.arch_config())
