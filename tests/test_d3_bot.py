@@ -143,6 +143,7 @@ class PacketAdapterTest(unittest.TestCase):
         self.assertTrue(pa.has_flip(player(0)))
         self.assertTrue(pa.has_flip(player(0, air=4)))
         self.assertTrue(pa.has_flip(player(0, air=4, jumped=True, timeout=0.5)))
+        self.assertTrue(pa.has_flip(player(0, air=1, jumped=True)))
         self.assertFalse(pa.has_flip(player(0, air=4, jumped=True)))
         self.assertFalse(pa.has_flip(player(0, air=4, dj=True)))
         self.assertFalse(pa.has_flip(player(0, air=3, jumped=True, dodged=True)))

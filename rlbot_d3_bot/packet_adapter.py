@@ -11,6 +11,7 @@ import numpy as np
 from nexto_obs import NEXTO_PAD_LOCS, ArenaObs, BallObs, CarObs, rotator_basis
 
 AIR_STATE_ON_GROUND = 0
+AIR_STATE_JUMPING = 1
 
 
 def _vec(v) -> np.ndarray:
@@ -18,12 +19,15 @@ def _vec(v) -> np.ndarray:
 
 
 def has_flip(player) -> bool:
-    """Match the sim: grounded, or airborne with an unused dodge in time."""
+    """Match the sim: grounded, or airborne with an unused dodge in time.
+
+    The game starts the dodge countdown only once the jump force ends.
+    """
     if int(player.air_state) == AIR_STATE_ON_GROUND:
         return True
     if player.has_double_jumped or player.has_dodged:
         return False
-    if player.has_jumped:
+    if player.has_jumped and int(player.air_state) != AIR_STATE_JUMPING:
         return player.dodge_timeout >= 0.0
     return True
 
