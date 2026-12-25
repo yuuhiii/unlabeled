@@ -28,8 +28,8 @@ def _net() -> GigaNet:
     return GigaNet(d_model=32, d_pad=8, n_blocks=1, critic_d_model=32, critic_blocks=1)
 
 
-def _rollout(net: GigaNet, t: int = 8, n: int = 32) -> td.RolloutStorage:
-    buf = td.RolloutStorage(t, n, torch.device("cpu"))
+def _rollout(net: GigaNet, t: int = 8, n: int = 32, device: str = "cpu") -> td.RolloutStorage:
+    buf = td.RolloutStorage(t, n, torch.device(device))
     buf.q.copy_(torch.randn_like(buf.q))
     buf.kvp.copy_(torch.randn_like(buf.kvp))
     obs = {"q": buf.q.reshape(-1, 32).float(), "kvp": buf.kvp.reshape(-1, 242).float()}
@@ -41,7 +41,7 @@ def _rollout(net: GigaNet, t: int = 8, n: int = 32) -> td.RolloutStorage:
     buf.next_values.zero_()
     buf.truncated.zero_()
     buf.terminated.copy_((torch.rand(t, n) < 0.2).to(torch.uint8))
-    side = torch.sign(torch.randn(t, n)) * buf.terminated
+    side = torch.sign(torch.randn(t, n, device=buf.terminated.device)) * buf.terminated
     buf.rewards.copy_(torch.stack((side, -side), dim=-1))
     return buf
 
@@ -124,6 +124,25 @@ class LearnerTest(unittest.TestCase):
         ema_moved = (learner.ema.state_dict()[name] - before[name]).abs().max()
         self.assertGreater(float(moved), 0.0)
         self.assertAlmostEqual(float(ema_moved / moved), 0.01, delta=0.002)
+
+    def test_ema_keeps_no_autograd_history(self) -> None:
+        net = _net()
+        learner = Learner(net, lr=1e-3, minibatch_size=64, amp_dtype=None, graphed=False)
+        learner.update(_rollout(net), StepSettings(0.99, 0.95, 0.01, 0.3))
+        for name, p in learner.ema.named_parameters():
+            self.assertFalse(p.requires_grad, name)
+            self.assertIsNone(p.grad_fn, name)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+    def test_learning_rate_change_re_records_the_step(self) -> None:
+        net = _net().cuda()
+        learner = Learner(net, lr=1e-3, minibatch_size=64, amp_dtype=torch.bfloat16)
+        buf = _rollout(net, device="cuda")
+        for lr in (1e-3, 1e-3, 1e-3, 5e-4, 2e-4):
+            learner.set_lr(lr)
+            before = net.actor_head.weight.detach().clone()
+            learner.update(buf, StepSettings(0.99, 0.95, 0.01, 0.3))
+            self.assertGreater(float((net.actor_head.weight.detach() - before).abs().max()), 0.0)
 
     def test_critic_learns_who_scores(self) -> None:
         net = _net()

@@ -106,7 +106,9 @@ class Learner:
             hi = lo + self.minibatch_size
             self._steps.step(kept[lo:hi], critic_rows[lo:hi])
         self.model.eval()
-        torch._foreach_lerp_(list(self.ema.parameters()), list(self.model.parameters()), 1.0 - self.ema_decay)
+        with torch.no_grad():
+            torch._foreach_lerp_(
+                list(self.ema.parameters()), list(self.model.parameters()), 1.0 - self.ema_decay)
         stats = torch.cat((self._steps.mean_stats(), self._steps.mean_details(),
                            torch.stack((std, explained, seen.std())))).tolist()
         out = dict(zip((*STAT_NAMES, "adv_std", "explained_var", "return_std"), stats))
