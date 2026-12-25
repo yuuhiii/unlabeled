@@ -161,6 +161,19 @@ class MicrobatchPpo:
             self._run()
         self._graph = graph
 
+    def _add_grads(self, loss: torch.Tensor) -> None:
+        """Same sums as ``loss.backward()``, added in a few batched kernels."""
+        grads = torch.autograd.grad(loss, self.params, allow_unused=True)
+        held, new = [], []
+        for p, g in zip(self.params, grads):
+            if g is None:
+                continue
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+            held.append(p.grad)
+            new.append(g)
+        torch._foreach_add_(held, new)
+
     def _run(self) -> None:
         q, kvp, act, logp, adv, ret = self._batch
         grads = [p.grad for p in self.params if p.grad is not None]
@@ -170,13 +183,13 @@ class MicrobatchPpo:
         for part in self._idx.split(self.micro_rows):
             weight = part.numel() / total
             loss, stats = self._actor(q, kvp, act, logp, adv, part, self._coefs)
-            (loss * weight).backward()
+            self._add_grads(loss * weight)
             self._stats[0].add_(stats[0], alpha=weight)
             self._stats[2:].add_(stats[1:], alpha=weight)
         for part in self._idx.split(self.micro_rows):
             weight = part.numel() / total
             loss, vf = self._critic(q, kvp, ret, part, self._coefs)
-            (loss * weight).backward()
+            self._add_grads(loss * weight)
             self._stats[1].add_(vf, alpha=weight)
         nn.utils.clip_grad_norm_(self.params, self._grad_clip)
         self.optimizer.step()

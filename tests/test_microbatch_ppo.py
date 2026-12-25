@@ -84,6 +84,20 @@ class MicrobatchPpoTest(unittest.TestCase):
     def test_shared_trunk_gradients_add_up(self) -> None:
         self._compare(16, 0)
 
+    def test_gradients_equal_backward_bit_for_bit(self) -> None:
+        for critic_d_model in (0, 384):
+            model = td.StrikerNet(critic_d_model=critic_d_model)
+            other = copy.deepcopy(model)
+            steps = MicrobatchPpo(model, _optimizer(model), 64, None, compiled=False, graphed=False)
+            for _ in range(3):
+                obs = {"q": torch.randn(16, td.NEXTO_Q_DIM), "kvp": torch.randn(16, td.PACKED_KV_DIM)}
+                steps._add_grads(model.actor_logits(obs).square().mean())
+                steps._add_grads(model.forward_value(obs).square().mean())
+                other.actor_logits(obs).square().mean().backward()
+                other.forward_value(obs).square().mean().backward()
+            for got, want in zip(model.parameters(), other.parameters(), strict=True):
+                self.assertTrue(torch.equal(got.grad, want.grad))
+
     def test_begin_replaces_batch_coefs_and_stats(self) -> None:
         want = td.StrikerNet()
         got = copy.deepcopy(want)
