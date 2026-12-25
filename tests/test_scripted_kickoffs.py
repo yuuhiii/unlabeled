@@ -51,6 +51,15 @@ class ScriptedKickoffsTest(unittest.TestCase):
             q, kvp = kickoff_obs(1, spawn)
             self.assertTrue(is_kickoff(q.half(), kvp.half()).all(), spawn)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "TF32 only exists on the GPU")
+    def test_kickoffs_are_recognised_with_low_precision_matmul(self) -> None:
+        before = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = True
+        self.addCleanup(setattr, torch.backends.cuda.matmul, "allow_tf32", before)
+        for spawn in range(5):
+            q, kvp = (x.half().cuda() for x in kickoff_obs(64, spawn))
+            self.assertTrue(is_kickoff(q, kvp).all(), spawn)
+
     def test_seats_are_shared_out(self) -> None:
         torch.manual_seed(0)
         q, kvp = kickoff_obs(8000)

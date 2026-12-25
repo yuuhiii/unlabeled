@@ -37,10 +37,18 @@ class Openers:
         return self.actions[spawn, step.clamp(0, self.actions.shape[1] - 1)]
 
 
+def spot_gaps(q: torch.Tensor) -> torch.Tensor:
+    """Distance ``[..., 5]`` of each car to every kickoff spot.
+
+    Plain subtraction: ``torch.cdist`` multiplies matrices and is 128 uu off once TF32 is allowed.
+    """
+    spots = torch.tensor(SPAWNS, device=q.device)
+    return (q[..., None, 5:7].float() * POS_SCALE - spots).norm(dim=-1)
+
+
 def spawn_of(q: torch.Tensor) -> torch.Tensor:
     """Kickoff slot of each row from the car position in its own team's frame."""
-    spots = torch.tensor(SPAWNS, device=q.device)
-    return torch.cdist(q[..., 5:7].float().reshape(-1, 2) * POS_SCALE, spots).argmin(-1).view(q.shape[:-1])
+    return spot_gaps(q).argmin(-1)
 
 
 def ball_moved(kvp: torch.Tensor) -> torch.Tensor:

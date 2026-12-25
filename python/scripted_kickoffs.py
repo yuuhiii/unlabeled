@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 
 from python.kickoff_drill import (
-    BALL, POS_SCALE, SPAWNS, Openers, ball_moved, idle_row, spawn_of,
+    BALL, POS_SCALE, Openers, ball_moved, idle_row, spawn_of, spot_gaps,
 )
 
 NEITHER, BOTH, ONE = 0.2, 0.5, 0.3
@@ -18,8 +18,7 @@ def is_kickoff(q: torch.Tensor, kvp: torch.Tensor) -> torch.Tensor:
 
     Cars see the ball in their own heading frame, so only its distance is comparable.
     """
-    spots = torch.tensor(SPAWNS, device=q.device)
-    gap = torch.cdist(q[..., 5:7].float().reshape(-1, 2) * POS_SCALE, spots).amin(-1).view(-1, 2)
+    gap = spot_gaps(q).amin(-1)
     to_ball = kvp[..., BALL + 5 : BALL + 7].float().norm(dim=-1)
     to_centre = q[..., 5:7].float().norm(dim=-1)
     central = (to_ball - to_centre).abs() * POS_SCALE < SPAWN_TOLERANCE
