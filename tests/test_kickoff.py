@@ -29,6 +29,15 @@ class KickoffTest(unittest.TestCase):
         self.assertEqual(int(self.openers.at(torch.tensor(0), torch.tensor(999))), int(self.openers.actions[0, -1]))
         self.assertLess(int(self.openers.actions.max()), 123)
 
+    def test_handover_waits_for_the_slowest_opener(self) -> None:
+        handover = round(train_kickoff.PLAY_SECONDS * 120 / self.openers.ticks)
+        self.assertGreater(handover, int(self.openers.touch_step.max()) + 5)
+
+    def test_spawn_outcomes(self) -> None:
+        got = train_kickoff.spawn_outcomes(torch.tensor([1.0, 0.0, -1.0, 0.5]), torch.tensor([0, 1, 3, 4]))
+        self.assertEqual({k: float(v) for k, v in got.items()}, {
+            "outcome_main_diagonal": 0.5, "outcome_main_offset": -1.0, "outcome_main_back": 0.5})
+
     def test_spawn_of(self) -> None:
         q = torch.zeros(5, 2, 32)
         q[:, :, 5:7] = torch.tensor(SPAWNS)[:, None] / POS_SCALE

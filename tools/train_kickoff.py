@@ -33,8 +33,9 @@ from python.kickoff_drill import (  # noqa: E402
 from python.rl_trainer import RLTrainEnv  # noqa: E402
 from python.train_tools import RunLogger  # noqa: E402
 
-PLAY_SECONDS = 4.0
+PLAY_SECONDS = 3.0
 DRILL_STEPS = 84
+SPAWN_GROUPS = {"diagonal": (0, 1), "offset": (2, 3), "back": (4, 4)}
 MIN_ORANGE_WAIT, MAX_ORANGE_WAIT = 6, 40
 
 
@@ -58,6 +59,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--resume", action="store_true")
     return p.parse_args(argv)
+
+
+def spawn_outcomes(outcome: torch.Tensor, spawn: torch.Tensor) -> dict[str, torch.Tensor]:
+    """Mean kickoff worth for each kind of kickoff spot."""
+    out = {}
+    for name, (lo, hi) in SPAWN_GROUPS.items():
+        mine = (spawn >= lo) & (spawn <= hi)
+        out[f"outcome_main_{name}"] = (outcome * mine).sum() / mine.sum().clamp_min(1)
+    return out
 
 
 class KickoffRun:
@@ -298,6 +308,8 @@ class KickoffRun:
                 named[f"outcome_{lane}"] = self.outcome[lo:hi].mean()
                 named[f"first_touch_{lane}_pct"] = 100.0 * first[lo:hi].float().mean()
         if self.playing:
+            lo, hi = lanes["main"]
+            named.update(spawn_outcomes(self.outcome[lo:hi], spawn[lo:hi, 0]))
             named["race_late_ms"] = 1000.0 * self.ticks / 120.0 * late[~drill].float().mean()
         return dict(zip(named, torch.stack([v.float() for v in named.values()]).tolist()))
 
