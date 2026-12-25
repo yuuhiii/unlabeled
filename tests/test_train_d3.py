@@ -383,6 +383,12 @@ class SlideStateTest(unittest.TestCase):
         self.assertEqual(slide.seen, [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)])
 
 
+class CudaGraphFlagTest(unittest.TestCase):
+    def test_on_by_default_and_can_be_disabled(self):
+        self.assertTrue(td.parse_args([]).cudagraphs)
+        self.assertFalse(td.parse_args(["--no-cudagraphs"]).cudagraphs)
+
+
 class HighVramFlagTest(unittest.TestCase):
     def test_presets_and_explicit_override(self):
         a = td.parse_args([])

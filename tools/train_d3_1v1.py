@@ -807,10 +807,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--device-index", type=int, default=0)
     p.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
-    # Off by default: on the power-capped L4 graphs gave no rollout gain and the
-    # graphed PPO loss re-copies the whole advantage buffer per minibatch (0.63 vs 1.05M/s e2e).
-    p.add_argument("--cudagraphs", action=argparse.BooleanOptionalAction, default=False,
-                   help="CUDA-graph the rollout policy step and the PPO loss (needs --compile)")
+    p.add_argument("--cudagraphs", action=argparse.BooleanOptionalAction, default=True,
+                   help="Replay the rollout policy step and the PPO minibatches as CUDA graphs "
+                        "(needs --compile)")
     p.add_argument("--checkpoint-dir", default="checkpoints/d3_1v1")
     p.add_argument("--resume", default=None, help="Path to .pt checkpoint to resume from (or 'auto')")
     p.add_argument("--init-weights", default=None,
