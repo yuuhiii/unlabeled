@@ -52,6 +52,7 @@ from python.rl_arch import (
     build_nexto_action_table,
     pack_kv,
 )
+from python.microbatch_ppo import MicrobatchPpo, PpoCoefs
 from python.rl_trainer import RLTrainEnv, compute_gae, loss_mask, team_reward
 from python.nexto_opponent import NextoOpponent
 from python.action_smoothness import ActionSmoothness
@@ -117,6 +118,9 @@ OBS_DTYPE = torch.float16
 # Beyond this (practically impossible at N=32k/64k), overflow rows fall back to
 # the next step's (post-reset) value in the shifted bootstrap below.
 TERMINAL_BOOTSTRAP_CAP = 4096
+# Rows per policy call while acting: small enough for activations to stay in the L2 cache.
+ACT_ROWS = 8192
+ACT_ROWS_UNGRAPHED = 16384
 
 
 class CompiledPolicy:
@@ -126,6 +130,7 @@ class CompiledPolicy:
     def __init__(self, model: StrikerNet, cudagraphs: bool = False) -> None:
         self._orig_mod = model
         self.cudagraphs = cudagraphs
+        self.act_rows = ACT_ROWS if cudagraphs else ACT_ROWS_UNGRAPHED
         hot = "reduce-overhead" if cudagraphs else None
         self.act_and_value = torch.compile(model.act_and_value, mode=hot)
         self.value_only = torch.compile(model.forward_value)
@@ -133,12 +138,22 @@ class CompiledPolicy:
         self.value = torch.compile(model.value)
         self.evaluate_actions_and_value = torch.compile(model.evaluate_actions_and_value)
         self._ppo_loss: Any = None
+        self._ppo_steps: dict[Any, MicrobatchPpo] = {}
+
+    def ppo_steps(
+        self, optimizer: torch.optim.Optimizer, minibatch_size: int, amp_dtype: torch.dtype | None
+    ) -> MicrobatchPpo:
+        """Recorded optimizer steps, kept across updates so the recording is reused."""
+        key = (id(optimizer), minibatch_size, amp_dtype)
+        if key not in self._ppo_steps:
+            self._ppo_steps[key] = MicrobatchPpo(self._orig_mod, optimizer, minibatch_size, amp_dtype)
+        return self._ppo_steps[key]
 
     def ppo_loss(self, *args: Any, **kwargs: Any) -> tuple[torch.Tensor, ...]:
-        """Gather + cast + forward + PPO loss as one compiled (optionally graphed) region."""
+        """Gather + cast + forward + PPO loss as one compiled region."""
         if self._ppo_loss is None:
             fn = functools.partial(ppo_minibatch_loss, self._orig_mod)
-            self._ppo_loss = torch.compile(fn, mode="reduce-overhead" if self.cudagraphs else None)
+            self._ppo_loss = torch.compile(fn)
         return self._ppo_loss(*args, **kwargs)
 
     def train(self, mode: bool = True) -> "CompiledPolicy":
@@ -325,6 +340,26 @@ def _rounded(obs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     return {k: v.to(OBS_DTYPE) for k, v in obs.items()}
 
 
+def _act_in_chunks(
+    model: Any, q: torch.Tensor, kvp: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``act_and_value`` for ``[N, 2, ...]`` obs, at most ``model.act_rows`` rows per call."""
+    n = q.shape[0]
+    arenas = max(1, getattr(model, "act_rows", 2 * n) // 2)
+    graphed = getattr(model, "cudagraphs", False)
+    parts = []
+    for lo in range(0, n, arenas):
+        if graphed:
+            torch.compiler.cudagraph_mark_step_begin()
+        out = model.act_and_value(_packed_seat_obs(q[lo : lo + arenas], kvp[lo : lo + arenas]))
+        # Graphed outputs are overwritten by the next replay: keep a copy.
+        parts.append(tuple(v.clone() for v in out) if graphed else out)
+    if len(parts) == 1:
+        return parts[0]
+    actions, logp, values = (torch.cat(column) for column in zip(*parts))
+    return actions, logp, values
+
+
 @torch.no_grad()
 def collect_rollout_fast(
     env: RLTrainEnv,
@@ -359,7 +394,6 @@ def collect_rollout_fast(
             if all_rows else None
         )
 
-    graphed = getattr(model, "cudagraphs", False)
     for t in range(buf.t_steps):
         cur_kvp = _obs_kvp(cur_obs)
         # Native packed obs has only q+kvp; legacy nexto keeps full kv for callers/tests.
@@ -367,10 +401,8 @@ def collect_rollout_fast(
         buf.q[t].copy_(cur_obs["q"])
         buf.kvp[t].copy_(cur_kvp)
 
-        if graphed:
-            torch.compiler.cudagraph_mark_step_begin()
         with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype or torch.float32):
-            actions, logp, values = model.act_and_value(_packed_seat_obs(buf.q[t], buf.kvp[t]))
+            actions, logp, values = _act_in_chunks(model, buf.q[t], buf.kvp[t])
 
         act_2d = actions.reshape(n, 2).contiguous()
         for lo, hi, opp in opponents or ():
@@ -501,7 +533,11 @@ def ppo_update_fast(
 
     model.train()
     fused = getattr(model, "ppo_loss", None)
-    graphed = getattr(model, "cudagraphs", False)
+    steps: MicrobatchPpo | None = None
+    if getattr(model, "cudagraphs", False):
+        steps = model.ppo_steps(optimizer, minibatch_size, amp_dtype)
+        steps.begin((b_q, b_kvp, b_act, b_logp, b_adv, b_ret),
+                    PpoCoefs(clip_eps, vf_coef, ent_coef, grad_clip))
     stats: list[torch.Tensor] = []
     params = list(model.parameters())
 
@@ -511,9 +547,10 @@ def ppo_update_fast(
             perm = valid[perm]
         for start in range(0, n_samples - minibatch_size + 1, minibatch_size):
             idx = perm[start : start + minibatch_size]
+            if steps is not None:
+                steps.step(idx)
+                continue
             args = (b_q, b_kvp, b_act, b_logp, b_adv, b_ret, idx, clip_eps, vf_coef, ent_coef, amp_dtype)
-            if graphed:
-                torch.compiler.cudagraph_mark_step_begin()
             if fused is not None:
                 loss, pg, vf, ent, kl = fused(*args)
             else:
@@ -522,10 +559,10 @@ def ppo_update_fast(
             loss.backward()
             nn.utils.clip_grad_norm_(params, grad_clip)
             optimizer.step()
-            # Graphed outputs are overwritten by the next replay: keep a copy.
-            stats.append(torch.stack((pg, vf, ent, kl)).clone())
+            stats.append(torch.stack((pg, vf, ent, kl)))
 
-    pg_m, vf_m, ent_m, kl_m = torch.stack(stats).mean(dim=0).tolist()
+    means = steps.mean_stats() if steps is not None else torch.stack(stats).mean(dim=0)
+    pg_m, vf_m, ent_m, kl_m = means.tolist()
     return pg_m, vf_m, ent_m, kl_m
 
 
@@ -906,6 +943,8 @@ def main(argv: list[str] | None = None) -> None:
         model.load_state_dict(ckpt["model_state_dict"])
         if "optimizer_state_dict" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            for group in optimizer.param_groups:
+                group["capturable"] = False
         start_update = int(ckpt.get("update", 0)) + 1
         total_agent_steps = int(ckpt.get("total_agent_steps", 0))
         prev_snapshot = copy.deepcopy(model).eval()
