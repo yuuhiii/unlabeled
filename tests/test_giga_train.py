@@ -125,6 +125,15 @@ class LearnerTest(unittest.TestCase):
         self.assertGreater(float(moved), 0.0)
         self.assertAlmostEqual(float(ema_moved / moved), 0.01, delta=0.002)
 
+    def test_update_ends_early_once_the_policy_moved_too_far(self) -> None:
+        net = _net()
+        learner = Learner(net, lr=1e-3, minibatch_size=32, amp_dtype=None, graphed=False)
+        buf = _rollout(net)
+        free = learner.update(buf, StepSettings(0.99, 0.95, 0.01, 0.5))
+        capped = learner.update(buf, StepSettings(0.99, 0.95, 0.01, 0.5, max_kl=-1.0))
+        self.assertGreater(free["opt_steps"], 2.0)
+        self.assertEqual(capped["opt_steps"], 1.0)
+
     def test_ema_keeps_no_autograd_history(self) -> None:
         net = _net()
         learner = Learner(net, lr=1e-3, minibatch_size=64, amp_dtype=None, graphed=False)

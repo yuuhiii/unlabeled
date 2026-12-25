@@ -44,6 +44,7 @@ class StepSettings:
     keep_floor: float = 0.1
     clip_eps: float = 0.2
     grad_clip: float = 0.5
+    max_kl: float = math.inf
 
 
 def zero_sum_(per_seat: torch.Tensor, arenas: torch.Tensor | None = None) -> torch.Tensor:
@@ -102,9 +103,13 @@ class Learner:
 
         self.model.train()
         self._steps.begin(flat, PpoCoefs(cfg.clip_eps, 1.0, cfg.ent_coef, cfg.grad_clip))
+        done = 0
         for lo in range(0, need, self.minibatch_size):
             hi = lo + self.minibatch_size
             self._steps.step(kept[lo:hi], critic_rows[lo:hi])
+            done += 1
+            if cfg.max_kl < math.inf and float(self._steps.mean_stats()[3]) > cfg.max_kl:
+                break
         self.model.eval()
         with torch.no_grad():
             torch._foreach_lerp_(
@@ -113,5 +118,5 @@ class Learner:
                            torch.stack((std, explained, seen.std())))).tolist()
         out = dict(zip((*STAT_NAMES, "adv_std", "explained_var", "return_std"), stats))
         out["kept_share"] = kept.numel() / rows.numel()
-        out["opt_steps"] = float(n_steps)
+        out["opt_steps"] = float(done)
         return out

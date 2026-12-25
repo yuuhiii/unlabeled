@@ -50,6 +50,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--ent-coef", type=float, default=0.002)
     p.add_argument("--gamma", type=float, default=0.999)
+    p.add_argument("--max-kl", type=float, default=0.008, help="end an update early once the policy moved this far")
     p.add_argument("--duty", type=float, default=0.35, help="share of wall time this process may keep the GPU busy")
     p.add_argument("--save-minutes", type=float, default=4.0)
     p.add_argument("--log-interval", type=int, default=1)
@@ -314,7 +315,7 @@ class KickoffRun:
         duels = torch.ones(self.args.count, dtype=torch.bool, device=self.device)
         duels[slice(*self._lanes()["drill"])] = False
         stats.update(self.learner.update(
-            self.buf, StepSettings(self.args.gamma, 0.95, self.args.ent_coef, 0.4), duels))
+            self.buf, StepSettings(self.args.gamma, 0.95, self.args.ent_coef, 0.4, max_kl=self.args.max_kl), duels))
         self.update += 1
         stats["clone_loss"] = 0.0
         if stats["on_time_pct"] < 90.0:
