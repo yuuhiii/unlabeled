@@ -243,7 +243,13 @@ class RolloutStorage:
         self.truncated = torch.empty((t_steps, n_envs), **u8)
         # +1 blue scored, -1 orange scored, 0 no goal (needs the "state" obs output)
         self.goal_side = torch.zeros((t_steps, n_envs), dtype=torch.int8, device=device)
+        self.scripted = torch.zeros((t_steps, n_envs, 2), dtype=torch.bool, device=device)
         self.valid_idx: torch.Tensor | None = None
+
+    def exclude_scripted(self) -> None:
+        """Drop samples whose action came from a script, on top of ``exclude_orange``."""
+        free = ~self.scripted.view(-1)
+        self.valid_idx = free.nonzero().squeeze(-1) if self.valid_idx is None else self.valid_idx[free[self.valid_idx]]
 
     def exclude_orange(self, n_arenas: int) -> None:
         """Drop orange samples of arenas ``[0, n_arenas)`` (opponent-controlled) from training."""
@@ -372,6 +378,7 @@ def collect_rollout_fast(
     reward_scale: float = 1.0,
     smoothness: Any = None,
     slide: Any = None,
+    script: Any = None,
 ) -> None:
     """Collect rollout in a single actor-critic pass per step (zero host syncs)."""
     model.eval()
@@ -414,6 +421,8 @@ def collect_rollout_fast(
         for lo, hi, opp in opponents or ():
             if hasattr(opp, "observe"):
                 opp.observe(act_2d[lo:hi])
+        if script is not None:
+            buf.scripted[t].copy_(script.drive(buf.q[t], buf.kvp[t], act_2d))
         buf.actions[t].copy_(act_2d)
         buf.logp[t].copy_(logp.reshape(n, 2))
         buf.values[t].copy_(values.reshape(n, 2))
@@ -437,6 +446,8 @@ def collect_rollout_fast(
             # the ball is in the half it went in on the step before the goal (blue's view = world frame)
             side = torch.sign(cur_obs["state"][:, 0, 1].float()) * out.terminated.float()
             buf.goal_side[t].copy_(side)
+        if script is not None:
+            script.end_step(out.done)
         for lo, hi, opp in opponents or ():
             if hasattr(opp, "reset_where"):
                 opp.reset_where(out.done[lo:hi])

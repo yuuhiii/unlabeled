@@ -27,7 +27,9 @@ from python.giga_league import League, Past, copy_state, elo_gap  # noqa: E402
 from python.giga_learner import Learner, Ramp, StepSettings  # noqa: E402
 from python.giga_profile import build_giga_profile, reset_weights, reward_weights  # noqa: E402
 from python.giga_stats import goal_split, rollout_stats  # noqa: E402
+from python.kickoff_drill import Openers  # noqa: E402
 from python.rl_trainer import RLTrainEnv  # noqa: E402
+from python.scripted_kickoffs import ScriptedKickoffs  # noqa: E402
 from python.train_tools import RunLogger  # noqa: E402
 
 TICKS = 8
@@ -66,6 +68,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--log-interval", type=int, default=10)
     p.add_argument("--max-minutes", type=float, default=0.0)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--openers", default=str(ROOT / "configs" / "speedflips_main.json"))
     p.add_argument("--resume", action="store_true")
     return p.parse_args(argv)
 
@@ -107,6 +110,7 @@ class GigaRun:
         self.rivals = [GigaNet().to(self.device).eval().requires_grad_(False) for _ in range(2)]
         self.rival_actors = [td.SnapshotActor(m, self.amp) for m in self.rivals]
         self.buf = td.RolloutStorage(args.rollout_steps, args.count, self.device)
+        self.script = self._script()
         self.steps = self.update = 0
         self.elo = 0.0
         self.rung: Past | None = None
@@ -124,6 +128,14 @@ class GigaRun:
             soccar_dir=self.args.soccar, count=count, ticks=TICKS, seed=seed))
         env.set_action_delay(self.args.delay)
         return env
+
+    def _script(self) -> ScriptedKickoffs | None:
+        if not self.args.openers:
+            return None
+        openers = Openers.load(Path(self.args.openers), self.device)
+        if (openers.ticks, openers.delay) != (TICKS, self.args.delay):
+            raise SystemExit(f"{self.args.openers} was searched for {openers.ticks} ticks with delay {openers.delay}")
+        return ScriptedKickoffs(openers, self.args.count, self.device)
 
     def _load(self, ckpt: dict[str, Any]) -> None:
         self.model.load_state_dict(ckpt["live_state_dict"])
@@ -178,7 +190,8 @@ class GigaRun:
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         td.collect_rollout_fast(self.env, self.policy, self.buf, self.amp,
-                                opponents=[(lo, hi, actor) for lo, hi, _, actor in rivals])
+                                opponents=[(lo, hi, actor) for lo, hi, _, actor in rivals], script=self.script)
+        self.buf.exclude_scripted()
         first_self = rivals[-1][1] if rivals else 0
         groups = [(lo, hi) for lo, hi, _, _ in rivals] + [(first_self, self.env.count)]
         goals = goal_split(self.buf.rewards, self.buf.terminated, groups)
@@ -196,6 +209,7 @@ class GigaRun:
         self.steps += rows
         self.update += 1
         minutes = rows / 2 * TICKS / 120.0 / 60.0
+        out["scripted_pct"] = 100.0 * float(self.buf.scripted.float().mean())
         out.update(now, play_s=t1 - t0, learn_s=t2 - t1, sps=rows / (t2 - t0), shaping=float(shaping),
                    goals_per_min=sum(a + b for a, b in goals) / minutes,
                    episodes_cut=float((self.buf.truncated > 0).sum()))
