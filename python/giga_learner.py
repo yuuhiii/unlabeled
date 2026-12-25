@@ -46,12 +46,16 @@ class StepSettings:
     grad_clip: float = 0.5
 
 
-def zero_sum_(per_seat: torch.Tensor) -> torch.Tensor:
-    """Replace ``[..., blue, orange]`` by half their difference, so both seats always cancel."""
+def zero_sum_(per_seat: torch.Tensor, arenas: torch.Tensor | None = None) -> torch.Tensor:
+    """Replace ``[..., blue, orange]`` by half their difference, so both seats always cancel.
+
+    ``arenas`` is an optional ``[N]`` mask; seats of other arenas keep their own numbers.
+    """
     half = 0.5 * (per_seat[..., 0] - per_seat[..., 1])
-    per_seat[..., 0] = half
-    per_seat[..., 1] = -half
-    return per_seat
+    both = torch.stack((half, -half), dim=-1)
+    if arenas is not None:
+        both = torch.where(arenas[:, None], both, per_seat)
+    return per_seat.copy_(both)
 
 
 class Learner:
@@ -75,10 +79,10 @@ class Learner:
         for group in self.optimizer.param_groups:
             group["lr"] = lr
 
-    def update(self, buf: Any, cfg: StepSettings) -> dict[str, float]:
-        """Learn from one rollout; the rewards, values and next values become zero-sum."""
+    def update(self, buf: Any, cfg: StepSettings, duels: torch.Tensor | None = None) -> dict[str, float]:
+        """Learn from one rollout; rewards, values and next values become zero-sum in ``duels``."""
         for column in (buf.rewards, buf.values, buf.next_values):
-            zero_sum_(column)
+            zero_sum_(column, duels)
         adv, ret = compute_gae(buf.rewards, buf.values, buf.terminated, buf.truncated, buf.next_values,
                                gamma=cfg.gamma, lam=cfg.lam)
         flat = [t.reshape(-1, *t.shape[3:]) for t in (buf.q, buf.kvp, buf.actions, buf.logp, adv, ret)]
