@@ -88,6 +88,8 @@ class BrainTest(unittest.TestCase):
         flip = {**car, "air_state": 4, "has_dodged": True, "dodge_elapsed": 0.5, "dodge_timeout": -1.0}
         self.assertEqual(jump_state(NS(**flip)), JumpState(True, 0.0, 0.5, False, True))
         self.assertFalse(jump_state(NS(**{**flip, "dodge_elapsed": 0.7})).flipping)
+        for ticks, flipping in ((79, True), (80, False)):
+            self.assertEqual(jump_state(NS(**{**flip, "dodge_elapsed": ticks / 120})).flipping, flipping)
         ground = {**car, "air_state": 0, "has_jumped": False, "dodge_elapsed": 0.4, "dodge_timeout": -1.0}
         self.assertEqual(jump_state(NS(**ground)), JumpState())
 
@@ -102,7 +104,7 @@ class BrainTest(unittest.TestCase):
             touching.append(seen.cars[1].on_ground)
             ages.append(round(jump.since_jump * 120))
             self.assertFalse(seen.cars[0].on_ground)
-        self.assertEqual(touching[1:], [True] * 5 + [False] * 6)
+        self.assertEqual(touching[1:], [True] * 6 + [False] * 5)
         self.assertEqual(ages, [0] * 9 + [1, 2, 3])
 
     def test_kickoff_clock_starts_when_the_car_leaves(self) -> None:
