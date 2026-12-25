@@ -19,7 +19,7 @@ import train_d3_1v1 as td  # noqa: E402
 from python.giga_arch import GigaNet  # noqa: E402
 from python.giga_match import Side  # noqa: E402
 from python.giga_profile import build_giga_profile, reward_weights  # noqa: E402
-from python.rl_env import RLTrainEnv  # noqa: E402
+from python.rl_trainer import RLTrainEnv  # noqa: E402
 from train_giga import match_win_pct  # noqa: E402
 
 TICKS, DELAY = 4, 3
