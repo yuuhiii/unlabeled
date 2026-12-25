@@ -52,6 +52,7 @@ from python.rl_arch import (
     build_nexto_action_table,
     pack_kv,
 )
+from python.advantage_filter import AdvantageFilter
 from python.microbatch_ppo import MicrobatchPpo, PpoCoefs
 from python.rl_trainer import RLTrainEnv, compute_gae, loss_mask, team_reward
 from python.nexto_opponent import NextoOpponent
@@ -508,6 +509,7 @@ def ppo_update_fast(
     ent_coef: float,
     grad_clip: float,
     amp_dtype: torch.dtype | None,
+    adv_filter: AdvantageFilter | None = None,
 ) -> tuple[float, float, float, float]:
     """Run PPO epochs with single-pass actor+critic eval and return mean stats."""
     advantages, returns = compute_gae(
@@ -528,6 +530,8 @@ def ppo_update_fast(
     b_ret = returns.reshape(batch)
     valid = buf.valid_idx
     ref = b_adv if valid is None else b_adv[valid]
+    if adv_filter is not None:
+        valid = adv_filter.select(b_adv, valid, minibatch_size)
     b_adv = (b_adv - ref.mean()) / (ref.std(unbiased=False) + 1e-8)
     n_samples = batch if valid is None else int(valid.numel())
 
@@ -789,6 +793,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument("--ent-coef", type=float, default=0.01)
     p.add_argument("--grad-clip", type=float, default=0.5)
+    p.add_argument("--adv-filter", type=float, default=0.0,
+                   help="Skip PPO rows below this share of the peak |advantage| (0 = off, Gigaflow uses 0.01)")
     p.add_argument("--ticks", type=int, default=8)
     p.add_argument("--d-model", type=int, default=256)
     p.add_argument("--d-pad", type=int, default=96)
@@ -987,6 +993,7 @@ def main(argv: list[str] | None = None) -> None:
         pool.load_state_dict(resumed_extra["pool"], lambda: copy.deepcopy(model))
     rng = random.Random(args.seed)
     normalizer = ReturnNormalizer((env.count, 2), args.gamma, device) if args.return_norm else None
+    adv_filter = AdvantageFilter(args.adv_filter) if args.adv_filter > 0.0 else None
     if normalizer is not None and "return_norm" in resumed_extra:
         normalizer.load_state_dict(resumed_extra["return_norm"])
 
@@ -1107,6 +1114,7 @@ def main(argv: list[str] | None = None) -> None:
             ent_coef=args.ent_coef,
             grad_clip=args.grad_clip,
             amp_dtype=amp_dtype,
+            adv_filter=adv_filter,
         )
         stats = env.pop_stats()
         torch.cuda.synchronize()
@@ -1139,6 +1147,7 @@ def main(argv: list[str] | None = None) -> None:
                 + (f" steer_chg={steer_change:.3f}" if steer_change is not None else "")
                 + (f" slide={slide_bonus:+.5f}" if slide_bonus is not None else "")
                 + f" hb={handbrake_pct:.1f}% boost={boost_pct:.0f}%"
+                + (f" kept={100 * adv_filter.kept_share:.0f}%" if adv_filter is not None else "")
                 + "".join(f" live_vs_{k}={100 * live_goals[f'live_share_vs_{k}']:.0f}%"
                           for k in ("nexto", "qm") if f"live_share_vs_{k}" in live_goals)
             )
@@ -1154,6 +1163,7 @@ def main(argv: list[str] | None = None) -> None:
                 lr=optimizer.param_groups[0]["lr"], stage=stages.stage_name, elo=pool.learner_elo,
                 reward_terms=reward_terms, steer_change=steer_change, slide_bonus=slide_bonus,
                 handbrake_pct=handbrake_pct, boost_pct=boost_pct, terminal_overflow=terminal_overflow,
+                adv_kept=adv_filter.kept_share if adv_filter is not None else None,
                 **live_goals,
             )
 

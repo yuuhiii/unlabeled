@@ -6,6 +6,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest import mock
 
 import torch
 
@@ -547,7 +548,6 @@ class ProfileObsSelectionTest(unittest.TestCase):
         self.assertEqual(names, ["q", "kv", "state"])
 
     def test_packed_branch_appends_state_on_packed_spec(self):
-        from unittest import mock
         from python import d3_dribble_profile as d3p
         from python.rewards import with_state_output
         from python.rl_schema import make_obs_profile
@@ -604,6 +604,31 @@ class OpponentMaskTest(unittest.TestCase):
         stats = td.ppo_update_fast(model, opt, buf, epochs=1, minibatch_size=16, gamma=0.99, lam=0.95,
                                    clip_eps=0.2, vf_coef=0.5, ent_coef=0.01, grad_clip=0.5, amp_dtype=None)
         self.assertTrue(all(torch.isfinite(torch.tensor(stats))))
+
+    def test_advantage_filter_trains_on_the_kept_valid_rows(self):
+        torch.manual_seed(0)
+        buf = td.RolloutStorage(4, 8, torch.device("cpu"))
+        for name in ("q", "kvp", "logp", "values", "rewards", "next_values"):
+            getattr(buf, name).normal_()
+        buf.actions.random_(0, 90)
+        buf.terminated.zero_()
+        buf.truncated.zero_()
+        buf.exclude_orange(4)
+        rows = td.AdvantageFilter(0.3)
+        kept = td.AdvantageFilter(0.3).select(
+            td.compute_gae(buf.rewards, buf.values, buf.terminated, buf.truncated, buf.next_values,
+                           gamma=0.99, lam=0.95)[0].reshape(-1), buf.valid_idx, 8)
+        model = td.StrikerNet()
+        seen = []
+        loss = td.ppo_minibatch_loss
+        with mock.patch.object(td, "ppo_minibatch_loss",
+                               side_effect=lambda *a: (seen.append(a[7]), loss(*a))[1]):
+            td.ppo_update_fast(model, torch.optim.AdamW(model.parameters(), lr=1e-3), buf, epochs=1,
+                               minibatch_size=8, gamma=0.99, lam=0.95, clip_eps=0.2, vf_coef=0.5,
+                               ent_coef=0.01, grad_clip=0.5, amp_dtype=None, adv_filter=rows)
+        self.assertLess(rows.kept_share, 1.0)
+        self.assertEqual(len(seen), kept.numel() // 8)
+        self.assertTrue(set(torch.cat(seen).tolist()) <= set(kept.tolist()))
 
 
 class FakeSnapshotModel(FakeModel):
