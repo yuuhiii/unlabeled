@@ -17,14 +17,14 @@ from python.kickoff_drill import BALL, POS_SCALE, SPAWNS, Openers  # noqa: E402
 from python.scripted_kickoffs import ScriptedKickoffs, is_kickoff  # noqa: E402
 
 CPU = torch.device("cpu")
+BALL_SEEN = ((-362.0, 3258.0), (362.0, 3258.0), (256.0, 3840.0), (-256.0, 3840.0), (0.0, 4608.0))
 KEEP = 99
 
 
 def kickoff_obs(n: int, spawn: int = 2) -> tuple[torch.Tensor, torch.Tensor]:
     q, kvp = torch.zeros(n, 2, 32), torch.zeros(n, 2, 242)
-    spot = torch.tensor(SPAWNS[spawn]) / POS_SCALE
-    q[..., 5:7] = spot
-    kvp[..., BALL + 5 : BALL + 7] = -spot
+    q[..., 5:7] = torch.tensor(SPAWNS[spawn]) / POS_SCALE
+    kvp[..., BALL + 5 : BALL + 7] = torch.tensor(BALL_SEEN[spawn]) / POS_SCALE
     return q, kvp
 
 
@@ -42,9 +42,14 @@ class ScriptedKickoffsTest(unittest.TestCase):
     def test_only_kickoffs_are_recognised(self) -> None:
         q, kvp = kickoff_obs(4)
         q[1, 0, 5] += 0.1
-        kvp[2, :, BALL + 5] += 0.1
+        kvp[2, :, BALL + 6] += 0.1
         kvp[3, :, BALL + 8] = 0.5
         self.assertEqual(is_kickoff(q, kvp).tolist(), [True, False, False, False])
+
+    def test_every_spawn_is_recognised(self) -> None:
+        for spawn in range(5):
+            q, kvp = kickoff_obs(1, spawn)
+            self.assertTrue(is_kickoff(q.half(), kvp.half()).all(), spawn)
 
     def test_seats_are_shared_out(self) -> None:
         torch.manual_seed(0)

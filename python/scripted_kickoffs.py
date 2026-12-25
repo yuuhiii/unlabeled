@@ -14,11 +14,16 @@ SPAWN_TOLERANCE = 20.0
 
 
 def is_kickoff(q: torch.Tensor, kvp: torch.Tensor) -> torch.Tensor:
-    """Arenas ``[N]`` with a resting centre ball and both cars on kickoff spots."""
+    """Arenas ``[N]`` with a resting centre ball and both cars on kickoff spots.
+
+    Cars see the ball in their own heading frame, so only its distance is comparable.
+    """
     spots = torch.tensor(SPAWNS, device=q.device)
     gap = torch.cdist(q[..., 5:7].float().reshape(-1, 2) * POS_SCALE, spots).amin(-1).view(-1, 2)
-    ball = (kvp[:, 0, BALL + 5 : BALL + 7].float() + q[:, 0, 5:7].float()).norm(dim=-1) * POS_SCALE
-    return (gap < SPAWN_TOLERANCE).all(-1) & (ball < SPAWN_TOLERANCE) & ~ball_moved(kvp)
+    to_ball = kvp[..., BALL + 5 : BALL + 7].float().norm(dim=-1)
+    to_centre = q[..., 5:7].float().norm(dim=-1)
+    central = (to_ball - to_centre).abs() * POS_SCALE < SPAWN_TOLERANCE
+    return (gap < SPAWN_TOLERANCE).all(-1) & central.all(-1) & ~ball_moved(kvp)
 
 
 class ScriptedKickoffs:
